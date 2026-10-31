@@ -1,0 +1,58 @@
+# Every value here comes from `.env` (copy it from `.env.example`). Compose
+# reads that file twice: once for `${...}` interpolation below, and once via
+# `env_file` to hand the API container its whole environment.
+services:
+  db:
+    image: postgres:17-bookworm
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    ports:
+      # Published on 5443 by default to match DATABASE_URL in .env, so running
+      # the API on the host (npm run start:dev) hits this same database.
+      - '${DB_HOST_PORT}:5432'
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}']
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  api:
+    build:
+      context: .
+      # The Dockerfile's other target, `prod`, is what CI publishes.
+      target: dev
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    # The app's entire config — PORT, JWT secrets, CORS_ORIGIN, RESEND_*, R2_*.
+    env_file:
+      - .env
+    environment:
+      # The one value that must differ inside the network: .env's DATABASE_URL
+      # points at localhost:5443 for host-side runs, which means nothing in
+      # here. `environment` wins over `env_file`, so this is the override.
+      DATABASE_URL: ${DATABASE_URL_DOCKER}
+    ports:
+      - '${API_HOST_PORT}:${PORT}'
+    volumes:
+      # Only the source trees are bind-mounted, not the whole project. Mounting
+      # `.` puts `dist/` and `node_modules/` on the host filesystem, where the
+      # macOS↔Linux mount can't service tsc's mkdir/rmdir (EBUSY, then ENOENT
+      # on every emitted file) and where the host's macOS-built native modules
+      # (argon2) would shadow the container's. Edits under these still hot-reload.
+      - ./src:/app/src
+      - ./test:/app/test
+      - ./prisma:/app/prisma
+    command: >
+      sh -c "npx prisma migrate deploy &&
+             npx prisma generate &&
+             npm run start:dev"
+
+volumes:
+  db-data:

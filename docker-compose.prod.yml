@@ -1,0 +1,109 @@
+# Server deployment. Unlike docker-compose.yml (local dev, builds from source)
+# this file pulls the images CI published to Docker Hub and never builds.
+#
+#   docker compose -f docker-compose.prod.yml pull
+#   docker compose -f docker-compose.prod.yml up -d
+#
+# Reads the .env already sitting next to it on the server. Compose uses that
+# file twice: for ${...} interpolation here, and via `env_file` to hand the API
+# its own configuration (JWT secrets, RESEND_*, R2_*, …).
+services:
+  postgres:
+    image: postgres:17-bookworm
+    container_name: ahn-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    # No `ports:` on purpose — the database is reachable only from inside the
+    # compose network. Publishing 5432/5443 on a public server would expose it
+    # to the internet. Use `docker compose exec postgres psql` to get a shell.
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}']
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # One-shot migration runner — the same published image as the api, which
+  # ships the prisma CLI as a runtime dependency for exactly this. Invoked via
+  # node_modules/.bin rather than `npx`, so nothing is fetched at runtime into
+  # the non-root user's home.
+  migrate:
+    image: ${API_IMAGE:-linkedhubs/ahn-api}:${API_TAG:-main}
+    container_name: ahn-migrate
+    command: ['node_modules/.bin/prisma', 'migrate', 'deploy']
+    environment:
+      # Composed from the POSTGRES_* values rather than reusing .env's
+      # DATABASE_URL_DOCKER, which names the dev compose file's `db` service.
+      DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}?schema=public
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: 'no'
+
+  api:
+    image: ${API_IMAGE:-linkedhubs/ahn-api}:${API_TAG:-main}
+    container_name: ahn-api
+    restart: unless-stopped
+    env_file:
+      # Optional so a host can supply everything through the real environment
+      # instead; compose would otherwise refuse to start when .env is absent.
+      - path: .env
+        required: false
+    environment:
+      # Hardcoded, NOT ${NODE_ENV:-production}: compose interpolates ${...}
+      # against .env too, so the `NODE_ENV=development` that .env.example ships
+      # would win and quietly run the server in dev mode.
+      NODE_ENV: production
+      # Inside the compose network the database is `postgres:5432`, not the
+      # host-facing localhost:5443 that .env's DATABASE_URL points at.
+      # Composed from the POSTGRES_* values rather than reusing .env's
+      # DATABASE_URL_DOCKER, which names the dev compose file's `db` service.
+      DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}?schema=public
+      PORT: 3000
+      # The browser talks to the SPA's origin and Caddy proxies /api/* from
+      # there, so requests are same-origin and this is only a fallback for
+      # direct API calls. Set APP_ORIGIN in .env to the real public URL.
+      CORS_ORIGIN: ${APP_ORIGIN:-https://careerhub.nexifylab.net}
+      # The SPA reaches the API as /api/auth/* (Caddy strips /api), so the
+      # refresh cookie must be scoped to that browser-visible path or it is
+      # never sent back to /api/auth/refresh.
+      REFRESH_COOKIE_PATH: /api/auth
+    ports:
+      # Bound to 127.0.0.1, NOT 0.0.0.0 — the host's Caddy reverse-proxies to
+      # this port, so it must never be reachable from the internet directly
+      # (that would bypass TLS and the proxy entirely). 3002 because the other
+      # stack on this server already uses 3001.
+      # Deliberately not API_HOST_PORT — that name is already taken by the dev
+      # compose file (3000) and .env carries it.
+      - '127.0.0.1:${API_PROXY_PORT:-3002}:3000'
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+
+  web:
+    image: ${WEB_IMAGE:-linkedhubs/ahn-web}:${WEB_TAG:-main}
+    container_name: ahn-web
+    restart: unless-stopped
+    depends_on:
+      - api
+    environment:
+      # Caddy reverse-proxies /api/* to this upstream (service name on the
+      # compose network). See the Caddyfile in the ahn-web repo.
+      API_UPSTREAM: http://api:3000
+      # ":80" — plain HTTP. The host's Caddy terminates TLS for
+      # careerhub.nexifylab.net and proxies here, so this inner Caddy must not
+      # try to obtain its own certificate.
+      APP_DOMAIN: ${APP_DOMAIN:-:80}
+    ports:
+      # 127.0.0.1 only, same reason as the api: the host's Caddy is the single
+      # public entrypoint. 8082 because the other stack already uses 8081.
+      - '127.0.0.1:${WEB_HOST_PORT:-8082}:80'
+
+volumes:
+  postgres_data:

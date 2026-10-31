@@ -1,0 +1,924 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+// Connection URL lives in `prisma.config.ts` now (Prisma 7) — the schema
+// datasource block no longer takes a `url`.
+datasource db {
+  provider = "postgresql"
+}
+
+// One `User` table with a `type` discriminator rather than three separate
+// tables — the FE's single `/login` door needs one lookup-by-email path
+// regardless of type. `companyId`/`staffRole` are meaningful only when
+// `type = STAFF`; enforced in the service layer, not a DB constraint (see
+// the auth plan doc for why). No `CompanyMembership` join table — nothing
+// today asks for one user to belong to multiple companies.
+enum UserType {
+  CANDIDATE
+  STAFF
+  PLATFORM_OPERATOR
+}
+
+// `@map` only renames the value Postgres stores on disk — `@prisma/client`
+// still serializes the *declared member name* over JSON, so it does nothing
+// to make the wire format match the FE's own literals (`workspace.ts`'s
+// `TEAM_ROLES`). Discovered wiring the FE to this API: `@map("Hiring
+// manager")` on `HIRING_MANAGER` produced `"HIRING_MANAGER"` over HTTP, not
+// `"Hiring manager"`. Kept here (space in the label forces a real
+// SCREAMING_SNAKE identifier) — the FE translates this one enum at the one
+// place it's actually consumed. The three enums below have no-space FE
+// literals, so their member names now *are* the FE's literals directly, no
+// `@map`, no translation needed — genuinely zero-translation for those.
+enum StaffRole {
+  ADMIN          @map("Admin")
+  RECRUITER      @map("Recruiter")
+  HIRING_MANAGER @map("Hiring manager")
+  INTERVIEWER    @map("Interviewer")
+}
+
+enum AccountStatus {
+  Active
+  Invited
+  Deactivated
+}
+
+enum CompanyPlan {
+  Starter
+  Growth
+  Enterprise
+}
+
+/**
+ * Whether the company has a paid subscription, which is a different question
+ * from `CompanyStatus` — that one asks whether the company is legitimate and
+ * is answered by a platform operator; this one asks whether it has paid and
+ * is answered by sales. A company must pass both to use the product.
+ *
+ * Deliberately four states, not a boolean. `NEVER_MEMBER` and `EXPIRED` both
+ * mean "no access right now" but call for completely different screens:
+ * one is an invitation, the other is a renewal, and showing a former
+ * customer a first-time pitch is the kind of thing people notice.
+ */
+enum MembershipStatus {
+  /// Signed up, never subscribed. The only state a new company starts in.
+  NEVER_MEMBER
+  /// A plan has been requested and is waiting for sales to process offline.
+  PENDING
+  ACTIVE
+  /// Previously ACTIVE and lapsed. Only reachable from ACTIVE — a company
+  /// that never subscribed can never become EXPIRED.
+  EXPIRED
+}
+
+/// One row per membership request, kept forever. This is the audit trail and
+/// the history: `Company` carries only the current state, denormalised so the
+/// authorization guard is a single cheap read.
+enum MembershipRequestStatus {
+  PENDING
+  APPROVED
+  /// Declined by sales, or superseded. Kept rather than deleted so
+  /// "this company asked before" stays answerable.
+  DECLINED
+}
+
+enum CompanyStatus {
+  /// Self-registered and not yet approved by a platform operator. The admin
+  /// can sign in and set the company up — write the company profile, invite
+  /// their team, draft jobs — but nothing they create is publicly visible
+  /// and no job can be published. Before this existed, self-signup returned
+  /// a token and the company was `Active` immediately, so anyone could
+  /// register a company and post to the public board.
+  Pending
+  Active
+  Suspended
+}
+
+model Company {
+  id                   String                @id @default(cuid())
+  companyName          String
+  careersSlug          String                @unique
+  website              String
+  headquarters         String
+  supportEmail         String
+  about                String                @default("")
+  plan                 CompanyPlan
+  /// `Pending` for every self-registration. Companies created by the seed
+  /// script are `Active`, and so is every row that existed before `Pending`
+  /// did — the migration leaves them alone, because retroactively
+  /// un-approving live customers would take their jobs off the board.
+  status               CompanyStatus         @default(Pending)
+  /// IANA zone the company schedules in. Interview times are written into
+  /// emails in this zone, because the alternative — what the code did — was
+  /// to write them in UTC, so a 10:00 interview in Yangon reached the
+  /// candidate as "3:30 AM UTC" and had to be converted by hand.
+  ///
+  /// Defaults to Yangon: this product's market. Not the candidate's own zone
+  /// because nothing reliably records one; the attached `.ics` covers that,
+  /// since a calendar converts to whatever device opens it.
+  timeZone             String                @default("Asia/Yangon")
+
+  /// --- Membership -------------------------------------------------------
+  /// Current subscription state. Denormalised from `membershipRequests` so
+  /// the access guard, which runs on nearly every request, is one indexed
+  /// read rather than a join and an aggregate.
+  membershipStatus     MembershipStatus      @default(NEVER_MEMBER)
+  /// The plan in force while ACTIVE. Distinct from `plan` above, which is
+  /// collected at signup as an intent and governs quotas; this is the one
+  /// sales actually activated. Null unless ACTIVE.
+  activePlan           CompanyPlan?
+  /// The plan asked for, held while PENDING so the pending screen can name
+  /// it. Kept after activation as a record of what was asked for.
+  requestedPlan        CompanyPlan?
+  membershipRequestedAt DateTime?
+  membershipActivatedAt DateTime?
+  /// When the current membership lapses. A date in the past means the
+  /// membership is over whether or not anything has run to update
+  /// `membershipStatus` — the status is a cache, this is the fact. Null
+  /// means no expiry set.
+  membershipExpiresAt  DateTime?
+  /// When the "your membership is about to lapse" notice was sent, so the
+  /// daily job sends it once rather than every morning for a week. Cleared
+  /// on activation, which is what re-arms it for the next term.
+  membershipExpiryNoticeAt DateTime?
+  membershipRequests   MembershipRequest[]
+  createdAt            DateTime              @default(now())
+  users                User[]
+  jobs                 Job[]
+  candidates           Candidate[]
+  interviews           Interview[]
+  offers               Offer[]
+  hires                Hire[]
+  pipelineStageConfigs PipelineStageConfig[]
+
+  @@map("companies")
+}
+
+// `Open`/`Draft`/`Paused`/`Closed` has no spaces or hyphens — zero-translation,
+// same as `CompanyPlan`.
+enum JobStatus {
+  Open
+  Draft
+  Paused
+  Closed
+}
+
+// Both enums below contain at least one hyphenated value (`On-site`,
+// `Full-time`, `Part-time`), which can't be a Prisma identifier. Rather than
+// half-translating (some values direct, one SCREAMING_SNAKE — exactly the
+// inconsistency that produced the `CompanyPlan` bug in M2), every value in
+// both enums goes SCREAMING_SNAKE + `@map`, consistently, even the ones that
+// technically could've been direct (`Remote`, `Hybrid`, `Contract`,
+// `Internship`). The FE translates both at the API boundary
+// (`features/admin/jobs/api.ts`), the same class of gap already accepted for
+// `StaffRole`.
+enum WorkMode {
+  REMOTE  @map("Remote")
+  HYBRID  @map("Hybrid")
+  ON_SITE @map("On-site")
+}
+
+enum EmploymentType {
+  FULL_TIME  @map("Full-time")
+  PART_TIME  @map("Part-time")
+  CONTRACT   @map("Contract")
+  INTERNSHIP @map("Internship")
+}
+
+model Job {
+  id             String         @id @default(cuid())
+  companyId      String
+  company        Company        @relation(fields: [companyId], references: [id])
+  title          String
+  department     String
+  location       String
+  workMode       WorkMode
+  employmentType EmploymentType
+  status         JobStatus      @default(Draft)
+  openings       Int
+  /// Advertised range, both optional — a posting may quote neither, a floor
+  /// only ("from 2,000,000"), or a full band. `JobsService` rejects a range
+  /// whose min exceeds its max. Whole units of `salaryCurrency` (kyat, not
+  /// lakh), monthly by convention.
+  salaryMin      Int?
+  salaryMax      Int?
+  salaryCurrency SalaryCurrency @default(MMK)
+  /// When applications close. Null = open until the job is closed by hand,
+  /// which is how every job behaved before this field existed.
+  closingDate    DateTime?
+  /// Soft delete. There is deliberately no hard delete: a job owns its
+  /// applicants, interviews, offers and hires, so removing the row would
+  /// destroy the hiring record of every person who ever applied to it.
+  /// Archiving hides it from the job list and the public board while
+  /// leaving all of that intact, and is reversible.
+  archivedAt     DateTime?
+  /// Denormalized pipeline count/preview — stored, not derived, until a real
+  /// Candidate/Application relation exists (next module). Don't "fix" this
+  /// into a computed field without that relation landing first.
+  candidates     Int            @default(0)
+  candidateNames String[]       @default([])
+  /// The staff member who created (or duplicated) the posting. Replaced the
+  /// free-text `hiringManager` field — a self-applied candidate's `owner`
+  /// is taken from this user's name. Null for seeded/legacy rows or once
+  /// that user is deleted.
+  postedById     String?
+  postedBy       User?          @relation("JobsPosted", fields: [postedById], references: [id], onDelete: SetNull)
+  postedAt       DateTime       @default(now())
+  tags           String[]       @default([])
+  requirements   String[]       @default([])
+  createdAt      DateTime       @default(now())
+  /// The real self-service applications against this job — named
+  /// `applications`, not `candidates`, only because that identifier is
+  /// already taken by the denormalized count above.
+  applications   Candidate[]
+  savedBy        SavedJob[]
+  /// Screening questions the candidate answers in the apply dialog — the
+  /// LinkedIn "a few questions from the employer" step. Empty = one-click
+  /// apply, which is how every job behaved before this existed.
+  questions      JobQuestion[]
+
+  @@index([companyId])
+  @@map("jobs")
+}
+
+// No spaces or hyphens — zero-translation, same as `JobStatus`. The FE owns
+// the human labels ("Short text", "Yes / No", …).
+enum ScreeningQuestionType {
+  TEXT
+  NUMBER
+  YES_NO
+  CHOICE
+}
+
+/// One screening question on a job. Replaced as a whole set on every job
+/// edit (`JobsService.update`), never patched one by one — answers already
+/// given are snapshotted onto `Candidate.screeningAnswers`, so rewriting or
+/// deleting a question never loses what an applicant said.
+model JobQuestion {
+  id        String                @id @default(cuid())
+  jobId     String
+  job       Job                   @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  prompt    String
+  type      ScreeningQuestionType
+  /// Only meaningful for `CHOICE` (at least two); always empty otherwise.
+  options   String[]              @default([])
+  required  Boolean               @default(true)
+  order     Int
+  createdAt DateTime              @default(now())
+
+  @@index([jobId])
+  @@map("job_questions")
+}
+
+// `Applied`/`Screening`/`Interview`/`Offer`/`Hired`/`Rejected` has no spaces —
+// zero-translation, same as `JobStatus`.
+enum PipelineStage {
+  Applied
+  Screening
+  Interview
+  Offer
+  Hired
+  Rejected
+}
+
+// Two of five values have a space ("Careers page", "Job board") — following
+// the WorkMode/EmploymentType rule (M14), every value goes SCREAMING_SNAKE +
+// `@map`, consistently, not just the two that strictly need it.
+enum CandidateSource {
+  CAREERS_PAGE @map("Careers page")
+  REFERRAL     @map("Referral")
+  LINKEDIN     @map("LinkedIn")
+  AGENCY       @map("Agency")
+  JOB_BOARD    @map("Job board")
+}
+
+model Candidate {
+  id           String          @id @default(cuid())
+  companyId    String
+  company      Company         @relation(fields: [companyId], references: [id])
+  name         String
+  email        String
+  /// Plain string matching a `Job.title` by convention, not a foreign key —
+  /// same string-matching convention the FE mock used
+  /// (`candidates/data/candidates.ts`'s own comment). Still true for
+  /// HR-added candidates; a self-applied one (below) also gets a real `job`
+  /// relation.
+  role         String
+  department   String
+  stage        PipelineStage   @default(Applied)
+  source       CandidateSource
+  /// 0 = not yet rated.
+  rating       Int             @default(0)
+  /// Copied from the applicant's own profile at apply time, then editable by
+  /// the recruiter — an HR-added candidate has no profile to copy from, so
+  /// theirs start empty. This is what Hybrid Matching scores against; before
+  /// it existed, matching fell back to the tags of the job they applied to.
+  skills       String[]        @default([])
+  lastActivity DateTime        @default(now())
+  owner        String
+  createdAt    DateTime        @default(now())
+  /// Set only for a candidate created via the real seeker-portal apply flow
+  /// (`POST /portal/jobs/:jobId/apply`) — null for one HR added directly
+  /// (import, referral, manual add), which has no specific `Job` row tying
+  /// it to a requisition beyond the free-text `role` above.
+  notes        CandidateNote[]
+  jobId        String?
+  job          Job?            @relation(fields: [jobId], references: [id])
+  /// Set only for a self-applied candidate — the login this application
+  /// belongs to, so `GET /portal/applications` can find "my" rows without
+  /// matching on name/email. Null for an HR-added candidate with no portal
+  /// account.
+  userId       String?
+  user         User?           @relation(fields: [userId], references: [id])
+  interviews   Interview[]
+  offers       Offer[]
+  hires        Hire[]
+  /// `{ questionId, prompt, type, answer }[]` — the job's screening questions
+  /// as they read when the candidate applied, with the answer as a string.
+  /// A snapshot, not a relation, for the same reason `skills` is one. Null
+  /// for an HR-added candidate or a job with no questions.
+  screeningAnswers Json?
+  stageEvents  CandidateStageEvent[]
+  /// Set when the *candidate* pulled out, as opposed to the company saying
+  /// no. The stage still moves to `Rejected` so the recruiter's board is
+  /// correct, but the two are different facts and the portal must not tell
+  /// someone they were rejected when they withdrew. Not derived from the
+  /// stage event's author name — that is free text, and inferring intent
+  /// from it would break the first time someone is called "Applicant".
+  withdrawnAt  DateTime?
+  /// The CV sent with this application — the profile one at apply time, or
+  /// one uploaded just for this job. Snapshotted so replacing the profile CV
+  /// later never changes what a recruiter already received.
+  resumeKey        String?
+  resumeFileName   String?
+
+  @@unique([userId, jobId])
+  @@index([companyId])
+  @@map("candidates")
+}
+
+/// Per-company display label + order for each of the 6 fixed `PipelineStage`
+/// values — cosmetic only. It does not add or remove stages: `Candidate.stage`
+/// stays keyed to the fixed enum above, so a company can rename/reorder how a
+/// stage is *shown* without touching matching logic, advance-stage
+/// progression, or Analytics' funnel math, all of which stay pinned to the
+/// canonical enum order/names. Exactly 6 rows per company, seeded once
+/// (`prisma/seed.ts` and `AuthService.registerEmployer`), never created or
+/// removed through the API — only `label`/`order` are ever patched.
+model PipelineStageConfig {
+  id        String        @id @default(cuid())
+  companyId String
+  company   Company       @relation(fields: [companyId], references: [id])
+  stage     PipelineStage
+  label     String
+  order     Int
+  createdAt DateTime      @default(now())
+  updatedAt DateTime      @updatedAt
+
+  @@unique([companyId, stage])
+  @@map("pipeline_stage_configs")
+}
+
+/// A candidate's bookmark on a job — the seeker portal's "Save" button.
+/// Unique on the pair since saving twice is just a no-op from the caller's
+/// side (`POST /portal/jobs/:jobId/save` is idempotent).
+model SavedJob {
+  id        String   @id @default(cuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id])
+  jobId     String
+  job       Job      @relation(fields: [jobId], references: [id])
+  createdAt DateTime @default(now())
+
+  @@unique([userId, jobId])
+  @@index([userId])
+  @@map("saved_jobs")
+}
+
+// Every value in all three enums below has a space or hyphen except
+// `Technical`/`Video`/`Phone` — following the WorkMode/EmploymentType rule,
+// translated consistently across the whole enum rather than only the values
+// that strictly need it.
+enum InterviewStatus {
+  /// Created via the "propose times to candidate" flow, no confirmed time
+  /// yet — `scheduledAt` holds the earliest proposed slot as a provisional
+  /// value until the candidate confirms one via
+  /// `PATCH /portal/interviews/:id/schedule`, which flips this to SCHEDULED.
+  NEEDS_SCHEDULING  @map("Needs scheduling")
+  SCHEDULED         @map("Scheduled")
+  AWAITING_FEEDBACK @map("Awaiting feedback")
+  COMPLETED         @map("Completed")
+  CANCELLED         @map("Cancelled")
+  NO_SHOW           @map("No-show")
+}
+
+enum InterviewType {
+  PHONE_SCREEN  @map("Phone screen")
+  TECHNICAL     @map("Technical")
+  SYSTEM_DESIGN @map("System design")
+  CULTURE_FIT   @map("Culture fit")
+  FINAL_ROUND   @map("Final round")
+}
+
+enum InterviewMode {
+  VIDEO   @map("Video")
+  ON_SITE @map("On-site")
+  PHONE   @map("Phone")
+}
+
+model Interview {
+  id                  String          @id @default(cuid())
+  companyId           String
+  company             Company         @relation(fields: [companyId], references: [id])
+  /// Plain string, not a foreign key — same convention `Candidate.role` uses
+  /// for `Job`, not solved here either (see that model's own comment).
+  candidateName       String
+  role                String
+  type                InterviewType
+  status              InterviewStatus @default(SCHEDULED)
+  mode                InterviewMode
+  scheduledAt         DateTime
+  durationMins        Int
+  /// How the candidate actually joins. Before these existed an interview
+  /// carried only its `mode`, so the invite said "Video, about 45 min" and
+  /// nothing else — the one thing the candidate needs was the one thing the
+  /// system could not hold.
+  ///
+  /// `meetingLink` is the URL for a `VIDEO` round; `location` is the address
+  /// for `ON_SITE`, or the arrangement for `PHONE` ("we'll call you on…").
+  /// Required by mode at the service layer rather than here, since existing
+  /// rows predate both and must stay readable.
+  meetingLink         String?
+  location            String?
+  /// When the day-before reminder was sent, so the daily job sends it once
+  /// rather than every morning. Cleared on reschedule, which re-arms it for
+  /// the new slot — a moved interview needs its own reminder.
+  reminderSentAt      DateTime?
+  /// Interviewer names, not a relation — same denormalized-strings
+  /// convention as `Job.candidateNames`.
+  /// Display names, as typed/picked when scheduling. Kept because it is
+  /// what every existing row has and what the UI renders.
+  panel               String[]        @default([])
+  /// The same people as `panel`, resolved to real accounts at schedule
+  /// time. This is what access control uses: an `INTERVIEWER` may only see
+  /// the candidates they are actually on a panel for, and deciding that by
+  /// matching a free-text name would break on a rename or a namesake.
+  /// Empty for a name that matches no team member, and for rows created
+  /// before this field existed that the migration could not resolve.
+  panelUserIds        String[]        @default([])
+  /// Denormalized count of `scorecards` below — kept in step by
+  /// `ScorecardsService` on every write. Stored rather than computed so the
+  /// interview grid can show "2 of 3 in" without joining on every row.
+  scorecardsSubmitted Int             @default(0)
+  scorecards          Scorecard[]
+  createdAt           DateTime        @default(now())
+  /// Optional real link to the `Candidate` this round is against — both
+  /// `NewInterviewPage`'s form and this row's `candidateName`/`role` already
+  /// identify the same person by string; this is what lets
+  /// `GET /portal/interviews` find "my" interviews by relation instead of a
+  /// name match. Null for an interview scheduled against a candidate with no
+  /// portal account.
+  candidateId         String?
+  candidate           Candidate?      @relation(fields: [candidateId], references: [id])
+  /// Only non-empty while `status = NEEDS_SCHEDULING` — the candidate-facing
+  /// options offered; cleared once one is confirmed into `scheduledAt`.
+  proposedSlots       DateTime[]      @default([])
+
+  @@index([companyId])
+  @@map("interviews")
+}
+
+// Only `Pending approval` has a space, but following the WorkMode/
+// EmploymentType rule, every value in the enum goes SCREAMING_SNAKE + `@map`
+// once even one does — not a half-translated enum.
+enum OfferStatus {
+  DRAFT            @map("Draft")
+  PENDING_APPROVAL @map("Pending approval")
+  SENT             @map("Sent")
+  ACCEPTED         @map("Accepted")
+  DECLINED         @map("Declined")
+  EXPIRED          @map("Expired")
+  WITHDRAWN        @map("Withdrawn")
+}
+
+model Offer {
+  id                String      @id @default(cuid())
+  companyId         String
+  company           Company     @relation(fields: [companyId], references: [id])
+  /// Plain strings, not foreign keys — same "not solved here" convention as
+  /// `Interview.candidateName`/`role`.
+  candidateName     String
+  role              String
+  department        String
+  baseSalary        Int
+  /// Only ever "USD" today — kept as a stored field rather than a hardcoded
+  /// display string so a second currency isn't a schema change later.
+  currency          String      @default("USD")
+  /// As written on the letter; "—" when the role has none.
+  equity            String
+  startDate         DateTime
+  /// The deadline to respond. Real offers have one; without it an offer
+  /// sat in `SENT` forever and `OfferStatus.EXPIRED` was a value nothing
+  /// ever set. Defaulted when the offer is sent, not when it is drafted —
+  /// the clock starts when the candidate can actually see it.
+  expiresAt         DateTime?
+  /// When the "your offer expires soon" nudge went out, so the daily job
+  /// sends it once. Cleared whenever the deadline moves.
+  reminderSentAt    DateTime?
+  status            OfferStatus @default(DRAFT)
+  /// Approver names, not a relation — same denormalized-strings convention
+  /// as `Interview.panel`.
+  approvers         String[]    @default([])
+  approvalsReceived Int         @default(0)
+  owner             String
+  updatedAt         DateTime    @updatedAt
+  createdAt         DateTime    @default(now())
+  /// Optional real link to the `Candidate` this offer is for — same
+  /// reasoning as `Interview.candidateId`, lets
+  /// `PATCH /portal/offers/:id/respond` be a real ownership-checked action
+  /// instead of a name match. Null for an offer with no linked portal
+  /// account.
+  candidateId       String?
+  candidate         Candidate?  @relation(fields: [candidateId], references: [id])
+  /// The onboarding record created once this offer is accepted, if any —
+  /// see `Hire.offerId`.
+  hire              Hire?
+
+  @@index([companyId])
+  @@map("offers")
+}
+
+// `Pre-boarding` has a hyphen; `In progress`/`Ready for day one` have spaces.
+// Following the WorkMode/EmploymentType rule, every value goes
+// SCREAMING_SNAKE + `@map`, consistently — not just the three that need it.
+enum OnboardingStatus {
+  PRE_BOARDING      @map("Pre-boarding")
+  IN_PROGRESS       @map("In progress")
+  READY_FOR_DAY_ONE @map("Ready for day one")
+  COMPLETED         @map("Completed")
+  BLOCKED           @map("Blocked")
+  CANCELLED         @map("Cancelled")
+}
+
+// Only `Not started` has a space, but the same rule applies to the whole enum.
+enum HrisSync {
+  NOT_STARTED @map("Not started")
+  PENDING     @map("Pending")
+  SYNCED      @map("Synced")
+  FAILED      @map("Failed")
+}
+
+model Hire {
+  id                String           @id @default(cuid())
+  companyId         String
+  company           Company          @relation(fields: [companyId], references: [id])
+  /// Plain strings, not foreign keys — same "not solved here" convention as
+  /// `Offer.candidateName`/`role`/`department`.
+  name              String
+  role              String
+  department        String
+  startDate         DateTime
+  status            OnboardingStatus @default(PRE_BOARDING)
+  tasksCompleted    Int              @default(0)
+  tasksTotal        Int
+  documentsReceived Int              @default(0)
+  documentsRequired Int
+  owner             String
+  hrisSync          HrisSync         @default(NOT_STARTED)
+  createdAt         DateTime         @default(now())
+  /// Real link to the accepted `Offer` this onboarding was created from —
+  /// replaces the old candidate-name string match `AddHireSheet` used to
+  /// find "which accepted offers aren't onboarded yet." One hire per offer.
+  /// Null for the pre-existing seeded rows (no backfill, same precedent
+  /// M16 set for `Interview`/`Offer.candidateId`).
+  offerId           String?          @unique
+  offer             Offer?           @relation(fields: [offerId], references: [id])
+  /// Derived from `offer.candidateId` at creation — same optional-link
+  /// convention `Interview`/`Offer` already use for `Candidate`.
+  candidateId       String?
+  candidate         Candidate?       @relation(fields: [candidateId], references: [id])
+
+  @@index([companyId])
+  @@map("hires")
+}
+
+model User {
+  id                       String           @id @default(cuid())
+  email                    String           @unique
+  passwordHash             String
+  name                     String
+  type                     UserType
+  status                   AccountStatus    @default(Active)
+  companyId                String?
+  company                  Company?         @relation(fields: [companyId], references: [id])
+  staffRole                StaffRole?
+  /// Bumped on logout-all / deactivate / password change to invalidate every
+  /// refresh token issued before that point.
+  tokenVersion             Int              @default(0)
+  /// Set on every successful `AuthService.login`. Settings → Team's "Last
+  /// active" column formats this client-side; null means never logged in
+  /// (an invited member who hasn't accepted yet).
+  lastLoginAt              DateTime?
+  /// SHA-256 hash of the raw accept-invite token emailed to an `Invited`
+  /// member — the raw token is never stored, same principle as a password
+  /// hash, though a fast hash is fine here since the token itself is a
+  /// high-entropy random value, not something to defend against brute force
+  /// dictionary attacks. Null once accepted (or never invited). `@unique` is
+  /// safe on a nullable column — Postgres never treats two `NULL`s as equal.
+  inviteTokenHash          String?          @unique
+  inviteTokenExpiresAt     DateTime?
+  /// SHA-256 hash of the raw forgot-password token emailed on
+  /// `POST /auth/forgot-password` — same never-store-the-raw-value principle
+  /// as `inviteTokenHash`. Null once used (or never requested).
+  resetTokenHash           String?          @unique
+  resetTokenExpiresAt      DateTime?
+  /// When this account proved it owns its email address. Null = unverified.
+  /// A timestamp rather than a boolean so "when" is answerable later without
+  /// another migration. Every row that existed before this field was added is
+  /// backfilled to its `createdAt` by the migration — those accounts were
+  /// created when no verification existed, and retroactively locking them out
+  /// of applying would be a worse outcome than trusting them.
+  emailVerifiedAt          DateTime?
+  /// SHA-256 hash of the raw verify-email token, same never-store-the-raw-
+  /// value principle as `inviteTokenHash` and `resetTokenHash`. Null once
+  /// verified (or once a newer token replaced it — only one is ever live).
+  verifyTokenHash          String?          @unique
+  verifyTokenExpiresAt     DateTime?
+  createdAt                DateTime         @default(now())
+  updatedAt                DateTime         @updatedAt
+  /// Only ever populated for `type = CANDIDATE` — this account's own
+  /// applications and saved jobs.
+  candidacies              Candidate[]
+  savedJobs                SavedJob[]
+  notifications            Notification[]
+  scorecards               Scorecard[]      @relation("ScorecardAuthor")
+  candidateNotes           CandidateNote[]  @relation("NoteAuthor")
+  stageEvents              CandidateStageEvent[] @relation("StageEventAuthor")
+  membershipRequests       MembershipRequest[]   @relation("MembershipRequester")
+  jobsPosted               Job[]            @relation("JobsPosted")
+  /// The fields below are only ever populated for `type = CANDIDATE` — the
+  /// seeker portal's own Profile page (`/portal/profile`). Nothing on the
+  /// `STAFF`/`PLATFORM_OPERATOR` side reads or writes these.
+  phone                    String?
+  location                 String?
+  headline                 String?
+  workAuthorization        String?
+  /// The role the seeker holds or is going for, e.g. "Frontend Developer".
+  /// Free text, shown to recruiters beside the headline.
+  position                 String?
+  /// What the seeker expects to be paid — whole units of
+  /// `expectedSalaryCurrency`, monthly by convention, same as
+  /// `Job.salaryMin`/`salaryMax`. Null = not stated.
+  expectedSalary           Int?
+  expectedSalaryCurrency   SalaryCurrency   @default(MMK)
+  /// The seeker's own skill list, maintained on `/portal/profile`. Copied
+  /// onto each `Candidate` row at apply time so a later profile edit never
+  /// silently rewrites what a recruiter already assessed.
+  skills                   String[]         @default([])
+  /// `{ label, url }[]`, validated at the DTO boundary (`LinkDto`), not by
+  /// the DB — the first `Json` field in this schema.
+  links                    Json?
+  /// The R2 object key, not a URL — a presigned GET is generated fresh on
+  /// every `GET /portal/profile` read (`StorageService.getDownloadUrl`),
+  /// since a stored URL would eventually expire.
+  resumeKey                String?
+  resumeFileName           String?
+  /// R2 object key of the candidate's profile photo (`avatars/<userId>/…`),
+  /// same presigned-GET-on-read approach as `resumeKey`.
+  avatarKey                String?
+  /// Job preferences — what the candidate is looking for, set on
+  /// `/portal/preferences` and read by `GET /portal/jobs/recommended`. Every
+  /// list empty means "no preference", not "matches nothing". Roles and
+  /// locations are free text (matched by substring against `Job.title`/
+  /// `Job.location`); categories match `Job.department` exactly, since that
+  /// is the only taxonomy jobs actually have.
+  preferredRoles           String[]         @default([])
+  preferredCategories      String[]         @default([])
+  preferredLocations       String[]         @default([])
+  preferredEmploymentTypes EmploymentType[] @default([])
+  preferredWorkModes       WorkMode[]       @default([])
+  /// Portal Settings → "Email me about updates". Off still writes the
+  /// in-app notification; only the email copy is skipped.
+  emailNotifications       Boolean          @default(true)
+
+  @@index([companyId])
+  @@map("users")
+}
+
+// No spaces or hyphens — zero-translation, same as `JobStatus`.
+enum DemoRequestStatus {
+  NEW
+  CONTACTED
+  RESOLVED
+}
+
+/// A lead from the public `/employers` marketing page's "Request a demo"
+/// form — not scoped to a `Company` (there usually isn't one yet; that's the
+/// whole point of the form), so this is the one resource only a
+/// `PLATFORM_OPERATOR` ever reads, the same audience Platform Admin already
+/// serves for everything cross-company. `teamSize` stays a plain string, not
+/// an enum — nothing branches on it server-side, it's descriptive lead data
+/// only, same "not solved here" call `Job.location`/`Candidate.role` already
+/// made for similarly-shaped fields.
+model DemoRequest {
+  id        String            @id @default(cuid())
+  name      String
+  email     String
+  company   String
+  teamSize  String
+  hiringFor String?
+  status    DemoRequestStatus @default(NEW)
+  createdAt DateTime          @default(now())
+  updatedAt DateTime          @updatedAt
+
+  @@map("demo_requests")
+}
+
+/// What happened. The kind drives the portal's icon and grouping; the stored
+/// `title`/`body` carry the already-rendered wording, so an old notification
+/// keeps reading the way it did when it was sent even if the copy changes.
+enum NotificationKind {
+  APPLICATION_RECEIVED
+  STAGE_CHANGED
+  INTERVIEW_SCHEDULED
+  INTERVIEW_SLOTS_PROPOSED
+  INTERVIEW_RESCHEDULED
+  INTERVIEW_CANCELLED
+  OFFER_EXTENDED
+  OFFER_WITHDRAWN
+}
+
+/// One row per thing the candidate should know about, written by
+/// `NotificationsService` alongside the email it sends for the same event.
+/// Only ever addressed to a `type = CANDIDATE` user today — staff-facing
+/// notifications would reuse this table, which is why the recipient is a
+/// plain `User` rather than a candidate.
+model Notification {
+  id        String           @id @default(cuid())
+  userId    String
+  user      User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+  kind      NotificationKind
+  title     String
+  body      String
+  /// Portal path to open when the notification is clicked, e.g.
+  /// `/portal/interviews`. Null when there is nothing specific to open.
+  link      String?
+  /// Null until the candidate has seen it — the unread badge counts these.
+  readAt    DateTime?
+  createdAt DateTime         @default(now())
+
+  @@index([userId, createdAt])
+  @@map("notifications")
+}
+
+/// How the interviewer would decide on their own. Deliberately four options
+/// with no neutral middle — "maybe" is what a scorecard exists to avoid.
+enum ScorecardRecommendation {
+  STRONG_YES @map("Strong yes")
+  YES        @map("Yes")
+  NO         @map("No")
+  STRONG_NO  @map("Strong no")
+}
+
+/// Currency a job's advertised salary is quoted in. Kyat is the default
+/// because that is what the market this runs in quotes; the others exist for
+/// companies hiring regionally.
+enum SalaryCurrency {
+  MMK
+  USD
+  SGD
+  THB
+}
+
+/// One interviewer's written verdict on one interview. Before this existed,
+/// `Interview.scorecardsSubmitted` was a bare counter a recruiter typed into
+/// by hand, so "Awaiting feedback" had nothing behind it and the INTERVIEWER
+/// role had nothing to do.
+model Scorecard {
+  id             String                  @id @default(cuid())
+  interviewId    String
+  interview      Interview               @relation(fields: [interviewId], references: [id], onDelete: Cascade)
+  /// Nullable so removing a user never deletes the assessment they wrote —
+  /// the hiring record outlives the account.
+  authorId       String?
+  author         User?                   @relation("ScorecardAuthor", fields: [authorId], references: [id], onDelete: SetNull)
+  /// Denormalized, for the same reason `Interview.panel` holds plain names:
+  /// the row must still read correctly once `author` is gone.
+  authorName     String
+  /// 1-5, matching the star control the candidate grid already uses.
+  rating         Int
+  recommendation ScorecardRecommendation
+  notes          String
+  createdAt      DateTime                @default(now())
+  updatedAt      DateTime                @updatedAt
+
+  /// One verdict per interviewer per round — a second submission edits the
+  /// first rather than stacking.
+  @@unique([interviewId, authorId])
+  @@index([interviewId])
+  @@map("scorecards")
+}
+
+/// A recruiter's running commentary on a candidate — the thing every ATS has
+/// and this one did not, so context lived in people's heads between rounds.
+model CandidateNote {
+  id          String    @id @default(cuid())
+  candidateId String
+  candidate   Candidate @relation(fields: [candidateId], references: [id], onDelete: Cascade)
+  /// Same reasoning as `Scorecard.authorId`.
+  authorId    String?
+  author      User?     @relation("NoteAuthor", fields: [authorId], references: [id], onDelete: SetNull)
+  authorName  String
+  body        String
+  createdAt   DateTime  @default(now())
+
+  @@index([candidateId, createdAt])
+  @@map("candidate_notes")
+}
+
+/// One row per stage change, written by `CandidatesService.update` in the
+/// same transaction as the change itself. The `Candidate.stage` column still
+/// holds the current stage — this is the audit trail behind it, not a
+/// replacement for it.
+///
+/// Exists because nothing recorded *when* a candidate moved, which made the
+/// obvious recruiting questions unanswerable: who has been sitting in
+/// Screening for twelve days, where does the funnel leak, how long does a
+/// hire take. All three are reads over this table.
+model CandidateStageEvent {
+  id          String        @id @default(cuid())
+  candidateId String
+  candidate   Candidate     @relation(fields: [candidateId], references: [id], onDelete: Cascade)
+  /// Null for the row written when the candidate first appears — there was
+  /// no previous stage to come from.
+  fromStage   PipelineStage?
+  toStage     PipelineStage
+  /// Same `SetNull` reasoning as `CandidateNote.authorId`: losing the staff
+  /// account must not erase the history. `authorName` keeps it readable.
+  authorId    String?
+  author      User?         @relation("StageEventAuthor", fields: [authorId], references: [id], onDelete: SetNull)
+  /// "System" for a move this app made on the candidate's behalf, e.g. the
+  /// row written at apply time.
+  authorName  String
+  /// Why, when the recruiter said. Only ever set on a move to `Rejected`
+  /// today; free text alongside `reason` so the structured answer stays
+  /// countable while the detail is still recorded.
+  reason      RejectionReason?
+  note        String?
+  createdAt   DateTime      @default(now())
+
+  /// Both reads this table serves are "this candidate, in order" and "this
+  /// company's moves in a window"; the second goes through `candidateId`.
+  @@index([candidateId, createdAt])
+  @@map("candidate_stage_events")
+}
+
+/// The countable half of "why did we reject them". Free text alone can't be
+/// grouped, and a rejection nobody can group is a rejection nobody learns
+/// from. `Other` exists so the list can stay short without forcing a bad fit.
+enum RejectionReason {
+  NotEnoughExperience
+  SkillsMismatch
+  FailedScreening
+  FailedInterview
+  CompensationMismatch
+  LocationOrAuthorization
+  WithdrewOrUnresponsive
+  /// Turned down an offer that was made. Distinct from withdrawing earlier:
+  /// this is the outcome a hiring team most needs to be able to count,
+  /// because it is the most expensive one.
+  DeclinedOffer
+  PositionClosed
+  HiredElsewhere
+  Other
+}
+
+/**
+ * The history and the audit trail. A request is never deleted: a company
+ * that lapsed and came back has several, and "have they been a member
+ * before" has to stay answerable long after the fact.
+ *
+ * `requestedBy*` is denormalised alongside the relation for the same reason
+ * `CandidateNote.authorName` is — losing the staff account must not erase
+ * who asked for what.
+ */
+model MembershipRequest {
+  id              String                  @id @default(cuid())
+  companyId       String
+  company         Company                 @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  plan            CompanyPlan
+  status          MembershipRequestStatus @default(PENDING)
+  requestedById   String?
+  requestedBy     User?                   @relation("MembershipRequester", fields: [requestedById], references: [id], onDelete: SetNull)
+  requestedByName String
+  requestedByEmail String
+  /// Set when sales approves or declines. Null while PENDING.
+  decidedAt       DateTime?
+  /// Free text from whoever processed it — a reference number, or why it
+  /// was declined.
+  decisionNote    String?
+  createdAt       DateTime                @default(now())
+
+  @@index([companyId, createdAt])
+  @@map("membership_requests")
+}

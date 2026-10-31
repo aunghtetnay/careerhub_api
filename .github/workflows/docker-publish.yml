@@ -1,0 +1,70 @@
+name: Publish image to Docker Hub
+
+# Pushes to main publish `:main` + `:main-<sha>`; a v* tag publishes the
+# semver tags and moves `:latest`. Pull requests build only — no credentials
+# are available to a fork's PR, and an unreviewed branch should not be able to
+# overwrite a published tag.
+on:
+  push:
+    branches: [main]
+    tags: ['v*.*.*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    env:
+      # Job level, not workflow level — the `secrets` context is not available
+      # to a workflow-level `env`, where it would silently resolve to an empty
+      # string and leave an invalid image name. Override by setting an Actions
+      # variable named DOCKERHUB_IMAGE (e.g. myorg/career-hub-api); otherwise
+      # this is <docker hub user>/ahn-api. The `|| 'local'` fallback keeps the
+      # name valid on fork PRs, where no secret is exposed and nothing is
+      # pushed anyway.
+      IMAGE_NAME: ${{ vars.DOCKERHUB_IMAGE || format('{0}/ahn-api', secrets.DOCKERHUB_USERNAME || 'local') }}
+    steps:
+      - uses: actions/checkout@v5
+
+      # No setup-qemu-action: amd64 only, and the runner is amd64, so the
+      # build is native. Adding linux/arm64 back would emulate it through
+      # QEMU and cost several times the build time.
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v3
+
+      # Skipped on pull_request: secrets are not exposed to fork PRs, so
+      # logging in would fail the run on exactly the builds we only want to
+      # verify.
+      - name: Log in to Docker Hub
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Derive tags and labels
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE_NAME }}
+          tags: |
+            type=ref,event=branch
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,prefix={{branch}}-
+            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          # Not the default final stage — `prod` is the compiled image; `dev`
+          # runs nest --watch over bind-mounted sources and is local-only.
+          target: prod
+          platforms: linux/amd64
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

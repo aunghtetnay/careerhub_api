@@ -57,6 +57,38 @@ const COMPANY_COUNTS = {
   },
 } as const;
 
+/**
+ * Translates a *derived* membership status into a stored-column query.
+ *
+ * `ACTIVE` and `EXPIRED` are not the same question as the column of the
+ * same name. A row stored `ACTIVE` whose `membershipExpiresAt` has passed
+ * is expired — the guard already refuses it and the list already renders it
+ * that way — so a filter has to ask the same question the badge answers.
+ * `PENDING` and `NEVER_MEMBER` carry no date, so they are a plain match.
+ */
+function membershipWhere(status?: MembershipStatus): Prisma.CompanyWhereInput | null {
+  if (!status) return null;
+  const now = new Date();
+
+  if (status === 'ACTIVE') {
+    return {
+      membershipStatus: 'ACTIVE',
+      OR: [{ membershipExpiresAt: null }, { membershipExpiresAt: { gt: now } }],
+    };
+  }
+
+  if (status === 'EXPIRED') {
+    return {
+      OR: [
+        { membershipStatus: 'EXPIRED' },
+        { membershipStatus: 'ACTIVE', membershipExpiresAt: { lte: now } },
+      ],
+    };
+  }
+
+  return { membershipStatus: status };
+}
+
 @Injectable()
 export class CompaniesService {
   constructor(private readonly prisma: PrismaService) {}
@@ -67,16 +99,29 @@ export class CompaniesService {
     const page = query.page ?? 1;
     const pageSize = query.pageSize ?? DEFAULT_COMPANY_PAGE_SIZE;
     const q = query.q?.trim();
+    // Every filter ANDed together, and all of them in SQL rather than over
+    // the page: filtering after `take` would page the unfiltered set and
+    // report a total that counts companies the operator cannot see.
+    // Composed as an `AND` list rather than one spread object: both the
+    // search and an `EXPIRED` membership filter are `OR` clauses, and
+    // spreading them into the same object would silently drop the first.
+    const clauses: Prisma.CompanyWhereInput[] = [];
     // Escaped for the same reason the job board's search is: a `%` typed
     // into a search box should match a percent sign, not everything.
-    const where: Prisma.CompanyWhereInput = q
-      ? {
-          OR: [
-            { companyName: { contains: escapeLike(q), mode: 'insensitive' } },
-            { careersSlug: { contains: escapeLike(q), mode: 'insensitive' } },
-          ],
-        }
-      : {};
+    if (q) {
+      clauses.push({
+        OR: [
+          { companyName: { contains: escapeLike(q), mode: 'insensitive' } },
+          { careersSlug: { contains: escapeLike(q), mode: 'insensitive' } },
+        ],
+      });
+    }
+    if (query.status) clauses.push({ status: query.status });
+    if (query.plan) clauses.push({ plan: query.plan });
+    const membership = membershipWhere(query.membershipStatus);
+    if (membership) clauses.push(membership);
+
+    const where: Prisma.CompanyWhereInput = clauses.length ? { AND: clauses } : {};
 
     const [total, companies] = await this.prisma.$transaction([
       this.prisma.company.count({ where }),

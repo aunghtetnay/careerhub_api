@@ -214,6 +214,85 @@ describe('Companies (e2e)', () => {
       });
   });
 
+  it('filters the list by status, plan and derived membership', async () => {
+    const login = await request(app.getHttpServer())
+      .post('/auth/login')
+      .send({ email: 'operator@careerhub.io', password: SEED_PASSWORD })
+      .expect(200);
+    const operatorToken: string = login.body.accessToken;
+    const auth = (path: string) =>
+      request(app.getHttpServer()).get(path).set('Authorization', `Bearer ${operatorToken}`);
+
+    // Company A: approved, on Growth, with a membership that lapsed
+    // yesterday. The stored column still says ACTIVE — settling it is the
+    // nightly job's business, not this list's.
+    await prisma.company.update({
+      where: { id: companyAId },
+      data: {
+        status: 'Active',
+        plan: 'Growth',
+        membershipStatus: 'ACTIVE',
+        membershipExpiresAt: new Date(Date.now() - 86_400_000),
+      },
+    });
+    // Company B: suspended, Starter, genuinely live membership.
+    await prisma.company.update({
+      where: { id: companyBId },
+      data: {
+        status: 'Suspended',
+        plan: 'Starter',
+        membershipStatus: 'ACTIVE',
+        membershipExpiresAt: new Date(Date.now() + 86_400_000),
+      },
+    });
+
+    const idsOf = (body: { items: { id: string }[] }) => body.items.map((row) => row.id);
+
+    await auth('/companies?status=Suspended')
+      .expect(200)
+      .expect(({ body }) => {
+        expect(idsOf(body)).toContain(companyBId);
+        expect(idsOf(body)).not.toContain(companyAId);
+      });
+
+    await auth('/companies?plan=Growth')
+      .expect(200)
+      .expect(({ body }) => {
+        expect(idsOf(body)).toContain(companyAId);
+        expect(idsOf(body)).not.toContain(companyBId);
+      });
+
+    // The point of filtering on the derived status: A is stored ACTIVE but
+    // its date has passed, so it belongs under EXPIRED and must not show
+    // under ACTIVE — otherwise the filter disagrees with the badge it sits
+    // beside, and with the guard that is already refusing them.
+    await auth('/companies?membershipStatus=EXPIRED')
+      .expect(200)
+      .expect(({ body }) => {
+        expect(idsOf(body)).toContain(companyAId);
+        expect(idsOf(body)).not.toContain(companyBId);
+      });
+
+    await auth('/companies?membershipStatus=ACTIVE')
+      .expect(200)
+      .expect(({ body }) => {
+        expect(idsOf(body)).toContain(companyBId);
+        expect(idsOf(body)).not.toContain(companyAId);
+      });
+
+    // Search and a filter together. Both are OR clauses internally, and
+    // merging them into one object dropped the search silently.
+    const companyA = await prisma.company.findUniqueOrThrow({ where: { id: companyAId } });
+    await auth(`/companies?q=${encodeURIComponent(companyA.companyName)}&membershipStatus=EXPIRED`)
+      .expect(200)
+      .expect(({ body }) => {
+        expect(idsOf(body)).toEqual([companyAId]);
+        expect(body.total).toBe(1);
+      });
+
+    await auth('/companies?status=NotAStatus').expect(400);
+  });
+
   it('rejects an unwhitelisted extra field on update', async () => {
     await request(app.getHttpServer())
       .patch(`/companies/${companyAId}`)

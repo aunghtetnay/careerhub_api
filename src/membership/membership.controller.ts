@@ -9,7 +9,7 @@ import { RequestMembershipDto } from './dto/request-membership.dto.js';
 import { ActivateMembershipDto } from './dto/activate-membership.dto.js';
 
 /**
- * Deliberately **not** behind `ActiveMembershipGuard`. This is the one part
+ * Deliberately **not** behind `CompanyAccessGuard`. This is the one part
  * of the product a company without a membership must be able to reach —
  * gating it would leave a new customer with no way to become one.
  */

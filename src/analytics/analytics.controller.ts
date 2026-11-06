@@ -4,7 +4,7 @@ import { RequireType } from '../auth/decorators/require-type.decorator.js';
 import type { AuthenticatedUser } from '../auth/auth.types.js';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard.js';
 import { StaffRoleGuard } from '../auth/guards/staff-role.guard.js';
-import { ActiveMembershipGuard } from '../auth/guards/active-membership.guard.js';
+import { CompanyAccessGuard } from '../auth/guards/company-access.guard.js';
 import { UserTypeGuard } from '../auth/guards/user-type.guard.js';
 import { AnalyticsService } from './analytics.service.js';
 import { QueryPipelineReportDto } from './dto/query-pipeline-report.dto.js';
@@ -18,7 +18,7 @@ import { QueryPipelineReportDto } from './dto/query-pipeline-report.dto.js';
 @Controller('analytics')
 // Membership-gated (Analytics): a company without a live membership
 // is refused here, not merely denied a sidebar link.
-@UseGuards(JwtAuthGuard, UserTypeGuard, StaffRoleGuard, ActiveMembershipGuard)
+@UseGuards(JwtAuthGuard, UserTypeGuard, StaffRoleGuard, CompanyAccessGuard)
 @RequireType('STAFF', 'PLATFORM_OPERATOR')
 export class AnalyticsController {
   constructor(private readonly analytics: AnalyticsService) {}

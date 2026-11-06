@@ -6,7 +6,7 @@ import { MembershipScheduler } from './membership.scheduler.js';
 @Module({
   controllers: [MembershipController],
   providers: [MembershipService, MembershipScheduler],
-  // `ActiveMembershipGuard` reads `MembershipService`'s static helpers only,
+  // `CompanyAccessGuard` reads `MembershipService`'s static helpers only,
   // so it needs no injection of this service — but exporting keeps the
   // option open for a module that wants the instance.
   exports: [MembershipService],

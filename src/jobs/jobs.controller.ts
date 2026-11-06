@@ -4,7 +4,7 @@ import { RequireType } from '../auth/decorators/require-type.decorator.js';
 import type { AuthenticatedUser } from '../auth/auth.types.js';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard.js';
 import { StaffRoleGuard } from '../auth/guards/staff-role.guard.js';
-import { ActiveMembershipGuard } from '../auth/guards/active-membership.guard.js';
+import { CompanyAccessGuard } from '../auth/guards/company-access.guard.js';
 import { RequireStaffRole } from '../auth/decorators/require-staff-role.decorator.js';
 import { HIRING_WRITE_ROLES } from '../auth/staff-permissions.js';
 import { UserTypeGuard } from '../auth/guards/user-type.guard.js';
@@ -16,7 +16,7 @@ import { JobsService } from './jobs.service.js';
 @Controller('jobs')
 // Membership-gated (Job Management): a company without a live membership
 // is refused here, not merely denied a sidebar link.
-@UseGuards(JwtAuthGuard, UserTypeGuard, StaffRoleGuard, ActiveMembershipGuard)
+@UseGuards(JwtAuthGuard, UserTypeGuard, StaffRoleGuard, CompanyAccessGuard)
 @RequireType('STAFF', 'PLATFORM_OPERATOR')
 export class JobsController {
   constructor(private readonly jobs: JobsService) {}

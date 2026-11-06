@@ -1,10 +1,11 @@
 import { Module } from '@nestjs/common';
 import { ConfigModule } from '@nestjs/config';
 import { APP_GUARD } from '@nestjs/core';
-import { ThrottlerGuard, ThrottlerModule } from '@nestjs/throttler';
+import { ThrottlerModule } from '@nestjs/throttler';
 import { ScheduleModule } from '@nestjs/schedule';
 import { createObserveModule } from '@nestjs/observe';
 import { AppController } from './app.controller.js';
+import { FriendlyThrottlerGuard } from './common/friendly-throttler.guard.js';
 import { AiModule } from './ai/ai.module.js';
 import { AppService } from './app.service.js';
 import { AuthModule } from './auth/auth.module.js';
@@ -92,7 +93,7 @@ const observeAppSecret = process.env.OBSERVE_APP_SECRET;
     AppService,
     // Global, so a route added later is limited by default rather than by
     // someone remembering to decorate it.
-    { provide: APP_GUARD, useClass: ThrottlerGuard },
+    { provide: APP_GUARD, useClass: FriendlyThrottlerGuard },
   ],
 })
 export class AppModule {}

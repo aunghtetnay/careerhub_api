@@ -125,6 +125,20 @@ export class AuthService {
     const user = await this.users.findByEmail(dto.email);
     if (!user) throw new UnauthorizedException('Incorrect email or password.');
 
+    // Before the password check, and it has to be: an invited account's
+    // hash is 32 random bytes nobody was ever told, so this branch is
+    // unreachable afterwards. Someone who was invited and goes to the sign-in
+    // page instead of the emailed link would otherwise be told their password
+    // is wrong, forever, with no way to discover that there is no password
+    // yet. The cost is that it confirms the address was invited — the same
+    // thing registration already discloses by refusing a duplicate — and it
+    // is worth paying to stop stranding every new team member.
+    if (user.status === 'Invited') {
+      throw new UnauthorizedException(
+        'This account has not been set up yet. Use the invitation link we emailed you to choose a password.',
+      );
+    }
+
     const passwordValid = await argon2.verify(user.passwordHash, dto.password);
     if (!passwordValid) throw new UnauthorizedException('Incorrect email or password.');
 

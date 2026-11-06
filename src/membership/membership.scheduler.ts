@@ -15,7 +15,7 @@ const DAY_MS = 24 * 60 * 60 * 1000;
  * the stored status after the fact.
  *
  * **This job is not the source of truth and must never become it.**
- * `ActiveMembershipGuard` derives access from the expiry date on every
+ * `CompanyAccessGuard` derives access from the expiry date on every
  * request, so a membership is over the moment its date passes whether or
  * not this has run. If the job fails, is paused, or is missing from a new
  * environment, access stays correct and only the emails are lost — which is

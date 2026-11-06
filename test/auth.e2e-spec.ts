@@ -5,6 +5,7 @@ import request from 'supertest';
 import { App } from 'supertest/types';
 import { vi } from 'vitest';
 import { AppModule } from '../src/app.module.js';
+import { grantMembership } from './activate-company.js';
 import { MailService } from '../src/mail/mail.service.js';
 import { PrismaService } from '../src/prisma/prisma.service.js';
 
@@ -55,6 +56,13 @@ describe('Auth (e2e)', () => {
 
   afterAll(async () => {
     await prisma.user.deleteMany({ where: { email: { endsWith: `@${TEST_DOMAIN}` } } });
+    // The companies too. Registering an employer creates one, and only the
+    // users were ever deleted — so every run of this spec left another
+    // orphan company behind in whatever database it ran against.
+    const slugs = { careersSlug: { startsWith: 'e2e-' } };
+    await prisma.pipelineStageConfig.deleteMany({ where: { company: slugs } });
+    await prisma.membershipRequest.deleteMany({ where: { company: slugs } });
+    await prisma.company.deleteMany({ where: slugs });
     await app.close();
   });
 
@@ -160,6 +168,53 @@ describe('Auth (e2e)', () => {
     // The refresh cookie from before logout is now stale — its `tokenVersion` no
     // longer matches the row `logout` bumped, so it must be rejected.
     await agent.post('/auth/refresh').expect(401);
+  });
+
+  it('tells an invited member to use their invitation link, not that their password is wrong', async () => {
+    const employer = await request(app.getHttpServer())
+      .post('/auth/register/employer')
+      .send({
+        companyName: 'E2E Invite Co',
+        careersSlug: `e2e-invite-${Date.now()}`,
+        website: 'https://e2e-invite.example',
+        headquarters: 'Remote',
+        supportEmail: uniqueEmail('invite-support'),
+        plan: 'Starter',
+        adminName: 'E2E Invite Admin',
+        adminEmail: uniqueEmail('invite-admin'),
+        password: 'E2eStrongPw9',
+      })
+      .expect(201);
+
+    // Scaffolding: inviting is behind the company-access guard, and a
+    // freshly registered company has not paid yet.
+    await grantMembership(app, employer.body.user.companyId);
+
+    const inviteeEmail = uniqueEmail('invitee');
+    await request(app.getHttpServer())
+      .post('/users')
+      .set('Authorization', `Bearer ${employer.body.accessToken}`)
+      .send({ name: 'E2E Invitee', email: inviteeEmail, staffRole: 'RECRUITER' })
+      .expect(201);
+
+    // An invited row's hash is 32 random bytes nobody was ever told, so no
+    // password reaches a valid answer. Before this, the only thing the
+    // invitee could be told was that their password was wrong — which was
+    // true and useless, and left them with nothing to try next.
+    const refused = await request(app.getHttpServer())
+      .post('/auth/login')
+      .send({ email: inviteeEmail, password: 'E2eStrongPw9' })
+      .expect(401);
+    expect(refused.body.message).toContain('invitation link');
+    expect(refused.body.message).not.toContain('Incorrect email or password');
+
+    // An address that does not exist still gets the generic answer: the
+    // invited branch is reachable, account enumeration past it is not.
+    const unknown = await request(app.getHttpServer())
+      .post('/auth/login')
+      .send({ email: uniqueEmail('ghost'), password: 'E2eStrongPw9' })
+      .expect(401);
+    expect(unknown.body.message).toBe('Incorrect email or password.');
   });
 
   it('rejects an unwhitelisted extra field on the register body', async () => {

@@ -69,6 +69,27 @@ describe('Rate limiting (e2e)', () => {
     expect(codes.slice(5)).toEqual([429, 429, 429]);
   });
 
+  it('says why in words, not with a class name', async () => {
+    const attempt = () =>
+      request(app.getHttpServer())
+        .post('/auth/login')
+        .send({ email: `${unique('nobody')}@${TEST_DOMAIN}`, password: 'WrongStrongPw1' });
+
+    let blocked: request.Response | undefined;
+    for (let i = 0; i < 8 && !blocked; i += 1) {
+      const res = await attempt();
+      if (res.status === 429) blocked = res;
+    }
+
+    // Every client renders `message` verbatim, so the default
+    // "ThrottlerException: Too Many Requests" reached users as-is under the
+    // login form — a class name and an error type, with nothing to say that
+    // waiting would fix it.
+    expect(blocked).toBeDefined();
+    expect(blocked!.body.message).not.toContain('ThrottlerException');
+    expect(blocked!.body.message).toBe('Too many attempts. Try again in a minute.');
+  });
+
   it('limits the endpoints that send mail to an address the caller chose', async () => {
     const ask = () =>
       request(app.getHttpServer())

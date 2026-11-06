@@ -5,7 +5,7 @@ import { RequireType } from '../auth/decorators/require-type.decorator.js';
 import type { AuthenticatedUser } from '../auth/auth.types.js';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard.js';
 import { StaffRoleGuard } from '../auth/guards/staff-role.guard.js';
-import { ActiveMembershipGuard } from '../auth/guards/active-membership.guard.js';
+import { CompanyAccessGuard } from '../auth/guards/company-access.guard.js';
 import { UserTypeGuard } from '../auth/guards/user-type.guard.js';
 import { QueryPipelineStagesDto } from './dto/query-pipeline-stages.dto.js';
 import { UpdatePipelineStageDto } from './dto/update-pipeline-stage.dto.js';
@@ -19,7 +19,7 @@ import { PipelineStagesService } from './pipeline-stages.service.js';
 @Controller('pipeline-stages')
 // Membership-gated (Settings → Pipeline stages): a company without a live membership
 // is refused here, not merely denied a sidebar link.
-@UseGuards(JwtAuthGuard, UserTypeGuard, StaffRoleGuard, ActiveMembershipGuard)
+@UseGuards(JwtAuthGuard, UserTypeGuard, StaffRoleGuard, CompanyAccessGuard)
 @RequireType('STAFF', 'PLATFORM_OPERATOR')
 export class PipelineStagesController {
   constructor(private readonly pipelineStages: PipelineStagesService) {}

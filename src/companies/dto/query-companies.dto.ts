@@ -1,5 +1,6 @@
+import { CompanyPlan, CompanyStatus, MembershipStatus } from '@prisma/client';
 import { Type } from 'class-transformer';
-import { IsInt, IsOptional, IsString, Max, MaxLength, Min } from 'class-validator';
+import { IsEnum, IsInt, IsOptional, IsString, Max, MaxLength, Min } from 'class-validator';
 
 /** Same ceiling the public job board uses — one page should be a page, not
  * an export. */
@@ -18,6 +19,26 @@ export class QueryCompaniesDto {
   @IsString()
   @MaxLength(100)
   q?: string;
+
+  /** Platform approval. */
+  @IsOptional()
+  @IsEnum(CompanyStatus)
+  status?: CompanyStatus;
+
+  @IsOptional()
+  @IsEnum(CompanyPlan)
+  plan?: CompanyPlan;
+
+  /**
+   * Filtered on the **derived** status, not the stored column — a
+   * membership whose expiry has passed is over whether or not anything has
+   * written that down, and this list already renders it as `EXPIRED`. A
+   * filter that disagreed with the badge beside it would be worse than no
+   * filter. See `membershipWhere` in the service.
+   */
+  @IsOptional()
+  @IsEnum(MembershipStatus)
+  membershipStatus?: MembershipStatus;
 
   @IsOptional()
   @Type(() => Number)

@@ -202,10 +202,56 @@ describe('Company approval (e2e)', () => {
       .set('Authorization', `Bearer ${seeker.body.accessToken}`)
       .expect(404);
 
+    // And the company's own team is out, on the session they already hold.
+    // Suspending used to hide the jobs from the public and leave the
+    // employer the entire workspace — every module, every candidate, every
+    // CV — while the platform screen claimed they were locked out.
+    for (const path of ['/jobs', '/candidates', '/interviews', '/offers', '/hires', '/users']) {
+      await request(app.getHttpServer())
+        .get(path)
+        .set('Authorization', `Bearer ${adminToken}`)
+        .expect(403)
+        .expect(({ body }) => {
+          expect(body.code).toBe('COMPANY_SUSPENDED');
+        });
+    }
+
+    // But their own company record stays readable, and must: it is what
+    // the "suspended" screen names and what the banner reads to know to
+    // render at all. Locking this one too would leave the team with six
+    // failed requests and no explanation anywhere.
+    await request(app.getHttpServer())
+      .get(`/companies/${companyId}`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .expect(200)
+      .expect(({ body }) => {
+        expect(body.status).toBe('Suspended');
+      });
+
+    // Writes too, not only reads.
+    await request(app.getHttpServer())
+      .post('/jobs')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ ...jobPayload, title: 'E2E Should Not Exist' })
+      .expect(403);
+
+    // The operator is not a tenant and keeps their view — a suspended
+    // company is the one they most need to look at.
+    await request(app.getHttpServer())
+      .get(`/jobs?companyId=${companyId}`)
+      .set('Authorization', `Bearer ${operatorToken}`)
+      .expect(200);
+
     await request(app.getHttpServer())
       .patch(`/companies/${companyId}`)
       .set('Authorization', `Bearer ${operatorToken}`)
       .send({ status: 'Active' })
+      .expect(200);
+
+    // Reinstating gives it straight back, on the same session.
+    await request(app.getHttpServer())
+      .get('/jobs')
+      .set('Authorization', `Bearer ${adminToken}`)
       .expect(200);
   });
 });

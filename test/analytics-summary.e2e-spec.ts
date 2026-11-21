@@ -185,7 +185,13 @@ describe('Analytics summary (e2e)', () => {
     await prisma.offer.deleteMany({ where: { companyId: { in: companies } } });
     await prisma.candidate.deleteMany({ where: { companyId: { in: companies } } });
     await prisma.pipelineStageConfig.deleteMany({ where: { companyId: { in: companies } } });
-    await prisma.user.deleteMany({ where: { email: { endsWith: `@${TEST_DOMAIN}` } } });
+    // Only this spec's own users. Most specs here delete every account on
+    // the shared test domain, which works only because files run
+    // sequentially — and shows up as an unrelated spec's correct password
+    // suddenly returning 401 whenever that assumption slips. Scoping the
+    // delete to the companies this file created costs nothing and cannot
+    // take anyone else's session with it.
+    await prisma.user.deleteMany({ where: { companyId: { in: companies } } });
     await prisma.company.deleteMany({ where: { careersSlug: { startsWith: SLUG_PREFIX } } });
     await app.close();
   });

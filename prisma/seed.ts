@@ -450,6 +450,130 @@ function stageTrail(
   }));
 }
 
+
+/**
+ * Slides the whole demo dataset forward so its newest record lands on today.
+ *
+ * The fixtures are written with fixed dates (August–September 2026). Time
+ * passes and they do not, so every "This month", "Last 30 days" and current-
+ * quarter view of a demo account eventually reads zero — not because the
+ * analytics are wrong but because the data stopped. A reporting screen whose
+ * date filters all show nothing is indistinguishable from a broken one.
+ *
+ * **Scoped to the two seeded companies by id.** This is the only part of the
+ * seed that rewrites rows it did not just create, so it is deliberately
+ * narrow: real companies registered through the app are never touched,
+ * whatever database this runs against. That matters because the seed is run
+ * on live installs to top up demo accounts.
+ *
+ * Idempotent by anchoring rather than shifting: the offset is measured from
+ * the current newest record each time, so a second run computes zero and
+ * changes nothing. A blind "+60 days" would march the data into the future
+ * every time anyone ran it.
+ *
+ * Every date on a row moves by the same offset, so relationships survive —
+ * an offer is still sent before it is answered, a hire still starts after
+ * the offer that created it.
+ */
+const DEMO_COMPANY_IDS = COMPANIES.map((company) => company.id);
+/** The fixture candidates. `candidate@careerhub.io` — the portal applicant
+ * the seed creates through the apply flow — is deliberately excluded: it is
+ * written fresh on every run and is therefore always current, so including
+ * it would pin the anchor to today and leave the rest of the dataset where
+ * it was. It is left where it is for the same reason. */
+const FIXTURE_CANDIDATE_EMAIL = '%@example.com';
+
+async function realignDemoDates(now: Date): Promise<void> {
+  // The anchor is the newest thing that has *already happened* among the
+  // tables that go stale — not just the newest candidate.
+  //
+  // Shifting by "now minus the newest candidate" alone pushed offers that
+  // were answered more recently into next year: an offer with a
+  // `decidedAt` in the future is a candidate who replied before they were
+  // asked. Taking the latest past-dated value anywhere guarantees the
+  // shift lands the dataset on today without carrying anything past it.
+  //
+  // Forward-looking dates are not considered and are expected to stay in
+  // the future: a start date, an interview slot and a response deadline
+  // are all things that have not happened yet.
+  const [candidates, offers] = await Promise.all([
+    prisma.candidate.aggregate({
+      where: { companyId: { in: DEMO_COMPANY_IDS }, email: { endsWith: '@example.com' } },
+      _max: { lastActivity: true },
+    }),
+    prisma.offer.aggregate({
+      where: { companyId: { in: DEMO_COMPANY_IDS } },
+      _max: { decidedAt: true, sentAt: true },
+    }),
+  ]);
+
+  // Hires are deliberately not consulted and not moved. `hireCreatedAt`
+  // already dates the live ones from `now` on every run, so they never go
+  // stale — but including them would pin the anchor to today and leave the
+  // tables that *do* go stale exactly where they were. That is the bug this
+  // function existed to fix and reintroduced the first time it was written.
+  const anchors = [
+    candidates._max.lastActivity,
+    offers._max.decidedAt,
+    offers._max.sentAt,
+  ].filter((date): date is Date => date !== null);
+
+  if (anchors.length === 0) {
+    console.log('Skipping demo date realignment — no seeded records.');
+    return;
+  }
+  const anchor = new Date(Math.max(...anchors.map((date) => date.getTime())));
+
+  const days = Math.floor((now.getTime() - anchor.getTime()) / (24 * 60 * 60 * 1000));
+  if (days <= 0) {
+    console.log('Demo dates are already current.');
+    return;
+  }
+
+  const ids = DEMO_COMPANY_IDS;
+  await prisma.$transaction([
+    prisma.$executeRaw`
+      UPDATE "jobs" SET
+        "postedAt"    = "postedAt"    + make_interval(days => ${days}::int),
+        "createdAt"   = "createdAt"   + make_interval(days => ${days}::int),
+        "closingDate" = "closingDate" + make_interval(days => ${days}::int),
+        "archivedAt"  = "archivedAt"  + make_interval(days => ${days}::int)
+      WHERE "companyId" = ANY(${ids})`,
+    prisma.$executeRaw`
+      UPDATE "candidates" SET
+        "lastActivity" = "lastActivity" + make_interval(days => ${days}::int),
+        "createdAt"    = "createdAt"    + make_interval(days => ${days}::int),
+        "withdrawnAt"  = "withdrawnAt"  + make_interval(days => ${days}::int)
+      WHERE "companyId" = ANY(${ids}) AND "email" LIKE ${FIXTURE_CANDIDATE_EMAIL}`,
+    // Reached through the candidate — stage events carry no company of
+    // their own, and must move with the candidate they belong to or the
+    // funnel would disagree with the pipeline.
+    prisma.$executeRaw`
+      UPDATE "candidate_stage_events" SET
+        "createdAt" = "createdAt" + make_interval(days => ${days}::int)
+      WHERE "candidateId" IN (
+        SELECT "id" FROM "candidates"
+        WHERE "companyId" = ANY(${ids}) AND "email" LIKE ${FIXTURE_CANDIDATE_EMAIL})`,
+    prisma.$executeRaw`
+      UPDATE "interviews" SET
+        "scheduledAt"    = "scheduledAt"    + make_interval(days => ${days}::int),
+        "createdAt"      = "createdAt"      + make_interval(days => ${days}::int),
+        "reminderSentAt" = "reminderSentAt" + make_interval(days => ${days}::int)
+      WHERE "companyId" = ANY(${ids})`,
+    prisma.$executeRaw`
+      UPDATE "offers" SET
+        "startDate"      = "startDate"      + make_interval(days => ${days}::int),
+        "createdAt"      = "createdAt"      + make_interval(days => ${days}::int),
+        "expiresAt"      = "expiresAt"      + make_interval(days => ${days}::int),
+        "reminderSentAt" = "reminderSentAt" + make_interval(days => ${days}::int),
+        "sentAt"         = "sentAt"         + make_interval(days => ${days}::int),
+        "decidedAt"      = "decidedAt"      + make_interval(days => ${days}::int)
+      WHERE "companyId" = ANY(${ids})`,
+  ]);
+
+  console.log(`Moved the demo dataset forward ${days} days so it ends today.`);
+}
+
 async function main() {
   const passwordHash = await argon2.hash(SEED_PASSWORD);
   const now = new Date();
@@ -717,6 +841,9 @@ async function main() {
       create: { userId: seededCandidateUser.id, jobId: seededSaveJob.id },
     });
   }
+
+  // Last, so it also moves anything the steps above just created.
+  await realignDemoDates(now);
 
   console.log(`Seed complete. Every seeded account's password is "${SEED_PASSWORD}".`);
 }

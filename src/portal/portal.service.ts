@@ -388,7 +388,12 @@ export class PortalService {
     // One transaction: an offer that reads accepted beside a candidate who
     // was never moved is exactly the inconsistency this replaces.
     const updated = await this.prisma.$transaction(async (tx) => {
-      const result = await tx.offer.update({ where: { id: offer.id }, data: { status } });
+      const result = await tx.offer.update({
+        where: { id: offer.id },
+        // The candidate answering is the moment the offer is settled, and
+        // the one a time-to-respond figure is measured to.
+        data: { status, decidedAt: offer.decidedAt ?? new Date() },
+      });
 
       // Only when there is a candidate to move, and only when the move is
       // real — an offer accepted by someone already marked Hired needs no

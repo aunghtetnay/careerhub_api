@@ -353,7 +353,7 @@ model Candidate {
   resumeFileName   String?
 
   @@unique([userId, jobId])
-  @@index([companyId])
+  @@index([companyId, createdAt])
   @@map("candidates")
 }
 
@@ -526,6 +526,23 @@ model Offer {
   /// sends it once. Cleared whenever the deadline moves.
   reminderSentAt    DateTime?
   status            OfferStatus @default(DRAFT)
+  /// When this offer was actually sent to the candidate, and when it was
+  /// settled one way or the other (accepted, declined, withdrawn, expired).
+  ///
+  /// `status` alone cannot answer "how many offers did we send this year" —
+  /// it is a current value with no date on it, and `updatedAt` is not a
+  /// substitute: fixing a typo in an accepted offer next March would move
+  /// that acceptance into March. Same reasoning that put
+  /// `CandidateStageEvent` behind the funnel. Two columns rather than a
+  /// second event table because nothing asks for the full history of an
+  /// offer yet — only when it went out and when it came back.
+  ///
+  /// Null on rows that predate these columns, and on any offer that has not
+  /// reached that point. Not backfilled from `updatedAt`: a guessed date
+  /// that looks exact is worse than an absent one, and the counts say how
+  /// many they are based on.
+  sentAt            DateTime?
+  decidedAt         DateTime?
   /// Approver names, not a relation — same denormalized-strings convention
   /// as `Interview.panel`.
   approvers         String[]    @default([])
@@ -544,7 +561,9 @@ model Offer {
   /// see `Hire.offerId`.
   hire              Hire?
 
-  @@index([companyId])
+  @@index([companyId, createdAt])
+  @@index([companyId, sentAt])
+  @@index([companyId, decidedAt])
   @@map("offers")
 }
 
@@ -598,7 +617,7 @@ model Hire {
   candidateId       String?
   candidate         Candidate?       @relation(fields: [candidateId], references: [id])
 
-  @@index([companyId])
+  @@index([companyId, createdAt])
   @@map("hires")
 }
 

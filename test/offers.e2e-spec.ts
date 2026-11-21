@@ -277,9 +277,61 @@ describe('Offers (e2e)', () => {
 
     const closed = await prisma.offer.findUniqueOrThrow({ where: { id: offer.body.id } });
     expect(closed.status).toBe('EXPIRED');
+    // Settled by the deadline passing rather than by anyone answering, but
+    // settled all the same — an expiry with no `decidedAt` would drop out
+    // of every "offers closed this month" count.
+    expect(closed.decidedAt).not.toBeNull();
     expect(
       sendSpy.mock.calls.some((call) => call[0].subject.includes('did not respond')),
     ).toBe(true);
+  });
+
+  /**
+   * `status` is a current value with no date on it, and `updatedAt` moves on
+   * any edit — correcting a typo in an accepted offer next March would move
+   * that acceptance into March. So "how many offers did we send this year"
+   * was not a question the data could answer. These two columns are the
+   * answer, and the same reasoning that put `CandidateStageEvent` behind the
+   * funnel rather than inferring it from each candidate's current stage.
+   */
+  it('records when an offer went out and when it was settled', async () => {
+    const draft = await request(app.getHttpServer())
+      .post('/offers')
+      .set('Authorization', `Bearer ${tokenA}`)
+      .send(validOfferPayload)
+      .expect(201);
+    // A draft has reached neither point.
+    expect(draft.body.sentAt).toBeNull();
+    expect(draft.body.decidedAt).toBeNull();
+
+    const sent = await request(app.getHttpServer())
+      .patch(`/offers/${draft.body.id}`)
+      .set('Authorization', `Bearer ${tokenA}`)
+      .send({ status: 'SENT' })
+      .expect(200);
+    expect(sent.body.sentAt).not.toBeNull();
+    // Sending is not settling — the candidate has not answered.
+    expect(sent.body.decidedAt).toBeNull();
+
+    // An edit that does not move the status leaves both alone, which is the
+    // whole point of not using `updatedAt`.
+    const edited = await request(app.getHttpServer())
+      .patch(`/offers/${draft.body.id}`)
+      .set('Authorization', `Bearer ${tokenA}`)
+      .send({ equity: '0.05%' })
+      .expect(200);
+    expect(edited.body.sentAt).toBe(sent.body.sentAt);
+    expect(edited.body.decidedAt).toBeNull();
+
+    const withdrawn = await request(app.getHttpServer())
+      .patch(`/offers/${draft.body.id}`)
+      .set('Authorization', `Bearer ${tokenA}`)
+      .send({ status: 'WITHDRAWN' })
+      .expect(200);
+    expect(withdrawn.body.decidedAt).not.toBeNull();
+    // And the send date is not rewritten by the ending — when the candidate
+    // first saw it stays true however it finished.
+    expect(withdrawn.body.sentAt).toBe(sent.body.sentAt);
   });
 
   it('sends an offer with no approvers, which is how the pipeline sends one', async () => {

@@ -3,6 +3,7 @@ import type { PipelineStage, RejectionReason } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service.js';
 import type { AuthenticatedUser } from '../auth/auth.types.js';
 import type { QueryPipelineReportDto } from './dto/query-pipeline-report.dto.js';
+import { resolvePeriod } from './dto/period.dto.js';
 
 /**
  * The happy-path progression. `Rejected` is a branch off it, not a step in
@@ -15,7 +16,6 @@ import type { QueryPipelineReportDto } from './dto/query-pipeline-report.dto.js'
 const FUNNEL_STAGES: PipelineStage[] = ['Applied', 'Screening', 'Interview', 'Offer', 'Hired'];
 
 const DAY_MS = 24 * 60 * 60 * 1000;
-const DEFAULT_DAYS = 90;
 /** A candidate sitting this long in one non-terminal stage is usually being
  * forgotten rather than considered. Same threshold the board colours at. */
 const STALLED_DAYS = 14;
@@ -43,8 +43,13 @@ export type StageDuration = {
 
 export type PipelineReport = {
   /** Cohort definition, stated in the response so a reader never has to
-   * guess what the numbers cover. */
+   * guess what the numbers cover. `windowDays` is kept alongside the two
+   * instants because a caller still has to render "the last 90 days"
+   * somewhere, and recomputing it from the dates in every client is how
+   * two clients end up disagreeing by one. */
   windowDays: number;
+  from: string;
+  to: string;
   cohortSize: number;
   funnel: FunnelStep[];
   timeInStage: StageDuration[];
@@ -77,14 +82,13 @@ export class AnalyticsService {
     query: QueryPipelineReportDto,
   ): Promise<PipelineReport> {
     const companyId = this.resolveCompanyId(user, query.companyId);
-    const windowDays = query.days ?? DEFAULT_DAYS;
-    const start = new Date(Date.now() - windowDays * DAY_MS);
+    const period = resolvePeriod(query);
 
     // The cohort: candidates who entered in the window. Their whole history
     // comes along, including events after the window, because "how far did
     // this intake get" is a question about the people, not the dates.
     const cohort = await this.prisma.candidate.findMany({
-      where: { companyId, createdAt: { gte: start } },
+      where: { companyId, createdAt: { gte: period.from, lt: period.to } },
       select: {
         id: true,
         stageEvents: {
@@ -95,12 +99,14 @@ export class AnalyticsService {
     });
 
     return {
-      windowDays,
+      windowDays: period.days,
+      from: period.from.toISOString(),
+      to: period.to.toISOString(),
       cohortSize: cohort.length,
       funnel: this.funnel(cohort),
       timeInStage: this.timeInStage(cohort),
       timeToHire: this.timeToHire(cohort),
-      rejections: await this.rejections(companyId, start),
+      rejections: await this.rejections(companyId, period.from, period.to),
       stalled: await this.stalled(companyId),
     };
   }
@@ -185,12 +191,12 @@ export class AnalyticsService {
    * the backfilled history. Naming it beats dropping those rows and
    * reporting a total that does not match the pipeline.
    */
-  private async rejections(companyId: string, start: Date) {
+  private async rejections(companyId: string, from: Date, to: Date) {
     const grouped = await this.prisma.candidateStageEvent.groupBy({
       by: ['reason'],
       where: {
         toStage: 'Rejected',
-        createdAt: { gte: start },
+        createdAt: { gte: from, lt: to },
         candidate: { companyId },
       },
       _count: { _all: true },

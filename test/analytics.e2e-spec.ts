@@ -194,8 +194,8 @@ describe('Analytics (e2e)', () => {
     expect(other.body.timeToHire).toBeNull();
     expect(other.body.rejections).toEqual([]);
 
-    // A window shorter than the cohort's age excludes it entirely, which is
-    // how the caller can tell the window is actually applied.
+    // The deprecated rolling window still works — the deployed frontend
+    // sends it and nothing else.
     await request(app.getHttpServer())
       .get('/analytics/pipeline?days=7')
       .set('Authorization', `Bearer ${token}`)
@@ -209,5 +209,71 @@ describe('Analytics (e2e)', () => {
       .get('/analytics/pipeline?days=9999')
       .set('Authorization', `Bearer ${token}`)
       .expect(400);
+  });
+
+  /**
+   * `days` can only say "the last N days", which is not a calendar period:
+   * "this year" is the question a hiring lead actually asks, and a rolling
+   * 365 days is a different set of people. `from`/`to` are absolute
+   * instants resolved by the caller, because the browser knows the viewer's
+   * timezone and this process does not — Myanmar is UTC+06:30, so a year
+   * boundary computed here would be six and a half hours late.
+   */
+  describe('an explicit reporting period', () => {
+    it('scopes the cohort to the window, and echoes it back', async () => {
+      const now = new Date();
+      const yearStart = new Date(Date.UTC(now.getUTCFullYear(), 0, 1));
+
+      const thisYear = await request(app.getHttpServer())
+        .get(
+          `/analytics/pipeline?from=${yearStart.toISOString()}&to=${new Date(now.getTime() + 60_000).toISOString()}`,
+        )
+        .set('Authorization', `Bearer ${token}`)
+        .expect(200);
+
+      // The fixtures were all created moments ago, so a window covering
+      // this year contains every one of them.
+      expect(thisYear.body.cohortSize).toBe(4);
+      expect(thisYear.body.from).toBe(yearStart.toISOString());
+      expect(thisYear.body.to).toBeDefined();
+    });
+
+    it('excludes a cohort that falls outside it', async () => {
+      // A window that closed before the fixtures existed. This is how a
+      // caller can tell the dates are actually applied rather than ignored
+      // in favour of a default.
+      const res = await request(app.getHttpServer())
+        .get('/analytics/pipeline?from=2020-01-01T00:00:00.000Z&to=2020-06-01T00:00:00.000Z')
+        .set('Authorization', `Bearer ${token}`)
+        .expect(200);
+
+      expect(res.body.cohortSize).toBe(0);
+      expect(res.body.funnel.every((step: { reached: number }) => step.reached === 0)).toBe(true);
+      // Rejections are windowed on the same dates, not left unfiltered.
+      expect(res.body.rejections).toEqual([]);
+    });
+
+    it('takes precedence over days when both are sent', async () => {
+      const res = await request(app.getHttpServer())
+        .get('/analytics/pipeline?from=2020-01-01T00:00:00.000Z&to=2020-06-01T00:00:00.000Z&days=365')
+        .set('Authorization', `Bearer ${token}`)
+        .expect(200);
+      expect(res.body.cohortSize).toBe(0);
+    });
+
+    it('refuses a backwards, empty, oversized or unparseable range', async () => {
+      const bad = [
+        'from=2026-07-01T00:00:00.000Z&to=2026-04-01T00:00:00.000Z',
+        'from=2026-07-01T00:00:00.000Z&to=2026-07-01T00:00:00.000Z',
+        'from=2000-01-01T00:00:00.000Z&to=2026-01-01T00:00:00.000Z',
+        'from=yesterday',
+      ];
+      for (const query of bad) {
+        await request(app.getHttpServer())
+          .get(`/analytics/pipeline?${query}`)
+          .set('Authorization', `Bearer ${token}`)
+          .expect(400);
+      }
+    });
   });
 });

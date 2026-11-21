@@ -346,6 +346,110 @@ function interviewCreatedAt(scheduledAt: string): Date {
   return candidate < cutoff ? candidate : cutoff;
 }
 
+
+/**
+ * When a seeded offer went out, and when it came back.
+ *
+ * `Offer.sentAt`/`decidedAt` exist because `status` carries no date and
+ * `updatedAt` moves on any edit, so "offers sent this quarter" was not a
+ * question the data could answer. Real rows are never backfilled — a
+ * guessed date that looks exact is worse than an absent one — but these
+ * rows are fabricated demo data, where the dates are chosen rather than
+ * inferred. Without them the whole Activity section of the analytics
+ * screen reads zero on a fresh install, which looks like a broken feature
+ * rather than an empty account.
+ */
+const OFFER_SETTLED_STATUSES = new Set(['ACCEPTED', 'DECLINED', 'EXPIRED', 'WITHDRAWN']);
+
+/**
+ * A settled offer's send date is anchored to when it was *answered*, not to
+ * when it was drafted.
+ *
+ * `offerCreatedAt` spreads resolved offers 30, 65, 100… days before their
+ * `updatedAt`, deliberately, so they land across different months. Dating
+ * the send from there would say candidates took five months to answer an
+ * offer, and the median response time — a headline number on the analytics
+ * screen — would be nonsense. A week or two before the answer is what the
+ * number is supposed to look like.
+ */
+const OFFER_RESPONSE_WINDOWS_DAYS = [7, 12, 17] as const;
+
+let offerSentIndex = 0;
+function offerSentAt(status: string, createdAt: Date, decidedAt: Date | null): Date | null {
+  // A draft has not reached the candidate, and one still going through
+  // approvals has not either.
+  if (status === 'DRAFT' || status === 'PENDING_APPROVAL') return null;
+
+  const earliest = daysAfter(createdAt, 1);
+  if (!decidedAt) return earliest;
+
+  const window = OFFER_RESPONSE_WINDOWS_DAYS[offerSentIndex++ % OFFER_RESPONSE_WINDOWS_DAYS.length];
+  const sent = daysBefore(decidedAt, window);
+  // Never before the offer existed, however the two dates were generated.
+  return sent > earliest ? sent : earliest;
+}
+
+function offerDecidedAt(status: string, updatedAt: string): Date | null {
+  return OFFER_SETTLED_STATUSES.has(status) ? new Date(updatedAt) : null;
+}
+
+function daysAfter(date: Date, days: number): Date {
+  return new Date(date.getTime() + days * 24 * 60 * 60 * 1000);
+}
+
+/**
+ * The stage history a seeded candidate would have accumulated.
+ *
+ * Every history-derived metric on the analytics screen reads
+ * `CandidateStageEvent` — the funnel, time-in-stage, time-to-hire,
+ * rejection reasons — and the seed wrote none, so all of them rendered
+ * zero on demo data however much the rest of the account was populated.
+ * The funnel exists precisely to tell "interviewed then rejected" apart
+ * from "never interviewed", and with no trail it cannot tell them apart
+ * either.
+ *
+ * Rejections are varied by index rather than all landing at the same
+ * depth, because a funnel where every rejection happens at Screening has
+ * no shape to read.
+ */
+const REJECTION_DEPTHS = [1, 2, 3] as const;
+const REJECTION_REASONS_BY_DEPTH = ['FailedScreening', 'FailedInterview', 'DeclinedOffer'] as const;
+const HAPPY_PATH = ['Applied', 'Screening', 'Interview', 'Offer', 'Hired'] as const;
+
+function stageTrail(
+  stage: string,
+  createdAt: Date,
+  lastActivity: Date,
+  index: number,
+): { fromStage: string | null; toStage: string; createdAt: Date; authorName: string; reason?: string }[] {
+  let path: string[];
+  let reason: string | undefined;
+
+  if (stage === 'Rejected') {
+    const depth = REJECTION_DEPTHS[index % REJECTION_DEPTHS.length];
+    path = [...HAPPY_PATH.slice(0, depth), 'Rejected'];
+    reason = REJECTION_REASONS_BY_DEPTH[index % REJECTION_REASONS_BY_DEPTH.length];
+  } else {
+    const end = HAPPY_PATH.indexOf(stage as (typeof HAPPY_PATH)[number]);
+    path = [...HAPPY_PATH.slice(0, end + 1)];
+  }
+
+  // Spread evenly between the two dates the candidate row already carries,
+  // so a trail never contradicts its own `createdAt`/`lastActivity`.
+  const span = Math.max(0, lastActivity.getTime() - createdAt.getTime());
+  const step = path.length > 1 ? span / (path.length - 1) : 0;
+
+  return path.map((toStage, position) => ({
+    fromStage: position === 0 ? null : path[position - 1],
+    toStage,
+    createdAt: new Date(createdAt.getTime() + step * position),
+    // The first row is written by the app when the candidate appears;
+    // every move after it was somebody's decision.
+    authorName: position === 0 ? 'System' : 'Seed data',
+    ...(toStage === 'Rejected' && reason ? { reason } : {}),
+  }));
+}
+
 async function main() {
   const passwordHash = await argon2.hash(SEED_PASSWORD);
   const now = new Date();
@@ -452,6 +556,39 @@ async function main() {
     );
   }
 
+  /**
+   * The stage history behind every history-derived metric.
+   *
+   * Guarded on the seeded candidates specifically rather than on the table,
+   * so a database that already holds them — every existing dev and demo
+   * install — gets the trail added rather than skipped. Candidates created
+   * through the app write their own events and are untouched.
+   */
+  const seededCandidates = await prisma.candidate.findMany({
+    where: { email: { endsWith: '@example.com' }, stageEvents: { none: {} } },
+    select: { id: true, stage: true, createdAt: true, lastActivity: true },
+    orderBy: { createdAt: 'asc' },
+  });
+  if (seededCandidates.length > 0) {
+    await prisma.candidateStageEvent.createMany({
+      data: seededCandidates.flatMap((candidate, index) =>
+        stageTrail(candidate.stage, candidate.createdAt, candidate.lastActivity, index).map(
+          (event) => ({
+            candidateId: candidate.id,
+            fromStage: event.fromStage as never,
+            toStage: event.toStage as never,
+            createdAt: event.createdAt,
+            authorName: event.authorName,
+            reason: (event.reason ?? null) as never,
+          }),
+        ),
+      ),
+    });
+    console.log(`Seeded a stage history for ${seededCandidates.length} candidates.`);
+  } else {
+    console.log('Skipping stage history — seeded candidates already have one.');
+  }
+
   // Same count-guard pattern as `Job`/`Candidate`.
   const existingInterviewCount = await prisma.interview.count();
   if (existingInterviewCount === 0) {
@@ -473,16 +610,47 @@ async function main() {
   const existingOfferCount = await prisma.offer.count();
   if (existingOfferCount === 0) {
     await prisma.offer.createMany({
-      data: OFFERS.map((offer) => ({
-        ...offer,
-        startDate: new Date(offer.startDate),
-        approvers: [...offer.approvers],
-        updatedAt: new Date(offer.updatedAt),
-        createdAt: offerCreatedAt(offer.status, offer.updatedAt),
-      })),
+      data: OFFERS.map((offer) => {
+        const createdAt = offerCreatedAt(offer.status, offer.updatedAt);
+        return {
+          ...offer,
+          startDate: new Date(offer.startDate),
+          approvers: [...offer.approvers],
+          updatedAt: new Date(offer.updatedAt),
+          createdAt,
+          sentAt: offerSentAt(offer.status, createdAt, offerDecidedAt(offer.status, offer.updatedAt)),
+          decidedAt: offerDecidedAt(offer.status, offer.updatedAt),
+        };
+      }),
     });
   } else {
     console.log(`Skipping offer seed — ${existingOfferCount} offers already exist.`);
+
+    /**
+     * Demo offers written before `sentAt`/`decidedAt` existed. Scoped to
+     * the seeded companies by id, because real offers are deliberately
+     * never backfilled — a guessed date that looks exact is worse than an
+     * absent one, and the API reports how many it cannot date. These rows
+     * are fabricated, so there is nothing to guess at.
+     */
+    const undated = await prisma.offer.findMany({
+      where: {
+        companyId: { in: COMPANIES.map((company) => company.id) },
+        sentAt: null,
+        status: { notIn: ['DRAFT', 'PENDING_APPROVAL'] },
+      },
+      select: { id: true, status: true, createdAt: true, updatedAt: true },
+    });
+    for (const offer of undated) {
+      const decidedAt = offerDecidedAt(offer.status, offer.updatedAt.toISOString());
+      await prisma.offer.update({
+        where: { id: offer.id },
+        data: { sentAt: offerSentAt(offer.status, offer.createdAt, decidedAt), decidedAt },
+      });
+    }
+    if (undated.length > 0) {
+      console.log(`Dated ${undated.length} seeded offers that predate sentAt/decidedAt.`);
+    }
   }
 
   // Same count-guard pattern as `Job`/`Candidate`/`Interview`/`Offer`.

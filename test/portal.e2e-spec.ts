@@ -409,6 +409,10 @@ describe('Portal (e2e)', () => {
       .send({ status: 'ACCEPTED' })
       .expect(200);
     expect(accepted.body.status).toBe('ACCEPTED');
+    // The candidate answering is when the offer was decided, and the
+    // instant a time-to-respond figure is measured to. `updatedAt` cannot
+    // stand in for it: any later edit would move it.
+    expect(accepted.body.decidedAt).not.toBeNull();
 
     const list = await request(app.getHttpServer())
       .get('/portal/offers')

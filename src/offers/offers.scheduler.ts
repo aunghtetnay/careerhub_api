@@ -92,7 +92,10 @@ export class OffersScheduler {
     for (const offer of lapsed) {
       const claimed = await this.prisma.offer.updateMany({
         where: { id: offer.id, status: 'SENT' },
-        data: { status: 'EXPIRED' },
+        // Settled by the deadline passing rather than by anyone answering,
+        // but settled all the same — an expiry that leaves `decidedAt`
+        // null would drop out of every "offers closed this month" count.
+        data: { status: 'EXPIRED', decidedAt: offer.decidedAt ?? now },
       });
       if (claimed.count === 0) continue;
 

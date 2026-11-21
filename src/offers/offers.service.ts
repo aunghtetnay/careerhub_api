@@ -3,6 +3,7 @@ import type { Offer } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { NotificationsService } from '../notifications/notifications.service.js';
 import type { AuthenticatedUser } from '../auth/auth.types.js';
+import { offerTimestamps } from './offer-lifecycle.js';
 import type { CreateOfferDto } from './dto/create-offer.dto.js';
 import type { QueryOffersDto } from './dto/query-offers.dto.js';
 import type { UpdateOfferDto } from './dto/update-offer.dto.js';
@@ -115,6 +116,10 @@ export class OffersService {
         ...(becomingSent && !offer.expiresAt && !dto.expiresAt
           ? { expiresAt: new Date(Date.now() + DEFAULT_RESPONSE_DAYS * DAY_MS) }
           : {}),
+        // When it went out and when it was settled. `status` carries no
+        // date and `updatedAt` moves on any edit, so without these two
+        // "offers sent this quarter" is not a question the data can answer.
+        ...(dto.status ? offerTimestamps(dto.status, offer.status, offer) : {}),
       },
     });
 

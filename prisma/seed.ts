@@ -501,8 +501,12 @@ async function realignDemoDates(now: Date): Promise<void> {
       where: { companyId: { in: DEMO_COMPANY_IDS }, email: { endsWith: '@example.com' } },
       _max: { lastActivity: true },
     }),
+    // Fixture offers only. The portal candidate's offer is written fresh
+    // against `now` on every run, so including it would pin the anchor to
+    // today and stop the dataset ever being moved — the same trap the
+    // hires fell into. Fixture rows carry no `candidateId`.
     prisma.offer.aggregate({
-      where: { companyId: { in: DEMO_COMPANY_IDS } },
+      where: { companyId: { in: DEMO_COMPANY_IDS }, candidateId: null },
       _max: { decidedAt: true, sentAt: true },
     }),
   ]);
@@ -559,7 +563,7 @@ async function realignDemoDates(now: Date): Promise<void> {
         "scheduledAt"    = "scheduledAt"    + make_interval(days => ${days}::int),
         "createdAt"      = "createdAt"      + make_interval(days => ${days}::int),
         "reminderSentAt" = "reminderSentAt" + make_interval(days => ${days}::int)
-      WHERE "companyId" = ANY(${ids})`,
+      WHERE "companyId" = ANY(${ids}) AND "candidateId" IS NULL`,
     prisma.$executeRaw`
       UPDATE "offers" SET
         "startDate"      = "startDate"      + make_interval(days => ${days}::int),
@@ -568,7 +572,7 @@ async function realignDemoDates(now: Date): Promise<void> {
         "reminderSentAt" = "reminderSentAt" + make_interval(days => ${days}::int),
         "sentAt"         = "sentAt"         + make_interval(days => ${days}::int),
         "decidedAt"      = "decidedAt"      + make_interval(days => ${days}::int)
-      WHERE "companyId" = ANY(${ids})`,
+      WHERE "companyId" = ANY(${ids}) AND "candidateId" IS NULL`,
   ]);
 
   console.log(`Moved the demo dataset forward ${days} days so it ends today.`);
@@ -810,25 +814,121 @@ async function main() {
     },
   });
 
-  const seededApplyJob = await prisma.job.findFirst({
-    where: { companyId: 'CO-1', title: 'Senior Frontend Engineer' },
-  });
-  if (seededApplyJob) {
-    await prisma.candidate.upsert({
-      where: { userId_jobId: { userId: seededCandidateUser.id, jobId: seededApplyJob.id } },
+  /**
+   * The job seeker's own side of the product, populated.
+   *
+   * The seed used to give this account a single application sitting at
+   * Applied. That is enough to prove the apply flow works and far too
+   * little to show the portal: the applications list, the timeline, the
+   * interviews page and the offers page all rendered as empty states, so
+   * half the product demonstrated as though it did nothing. These are the
+   * same five stages an employer sees on the pipeline, seen from the other
+   * side.
+   */
+  const SEEKER_APPLICATIONS = [
+    { title: 'Senior Frontend Engineer', stage: 'Applied'    as const, daysAgo: 3 },
+    { title: 'DevOps Engineer',          stage: 'Screening'  as const, daysAgo: 18 },
+    { title: 'Product Designer',         stage: 'Interview'  as const, daysAgo: 31 },
+    { title: 'Backend Engineer, Payments', stage: 'Offer'    as const, daysAgo: 44 },
+    { title: 'Data Analyst',             stage: 'Rejected'   as const, daysAgo: 57 },
+  ];
+
+  const seekerCandidates = new Map<string, { id: string; companyId: string; department: string }>();
+  for (const [index, app] of SEEKER_APPLICATIONS.entries()) {
+    const job = await prisma.job.findFirst({ where: { companyId: 'CO-1', title: app.title } });
+    if (!job) continue;
+    const appliedAt = daysBefore(now, app.daysAgo);
+
+    const candidate = await prisma.candidate.upsert({
+      where: { userId_jobId: { userId: seededCandidateUser.id, jobId: job.id } },
       update: {},
       create: {
-        companyId: seededApplyJob.companyId,
-        jobId: seededApplyJob.id,
+        companyId: job.companyId,
+        jobId: job.id,
         userId: seededCandidateUser.id,
         name: seededCandidateUser.name,
         email: seededCandidateUser.email,
-        role: seededApplyJob.title,
-        department: seededApplyJob.department,
-        owner: 'Unassigned',
+        role: job.title,
+        department: job.department,
+        stage: app.stage,
+        owner: index % 2 === 0 ? 'Ei Phyu' : 'Thura Zaw',
         source: 'CAREERS_PAGE',
+        createdAt: appliedAt,
+        lastActivity: daysBefore(now, Math.max(1, Math.floor(app.daysAgo / 3))),
       },
     });
+    seekerCandidates.set(app.title, {
+      id: candidate.id, companyId: job.companyId, department: job.department,
+    });
+
+    // The trail the timeline reads. Written only when there is none, so a
+    // re-run neither duplicates it nor overwrites real history.
+    const existing = await prisma.candidateStageEvent.count({ where: { candidateId: candidate.id } });
+    if (existing === 0) {
+      await prisma.candidateStageEvent.createMany({
+        data: stageTrail(app.stage, appliedAt, candidate.lastActivity, index).map((event) => ({
+          candidateId: candidate.id,
+          fromStage: event.fromStage as never,
+          toStage: event.toStage as never,
+          createdAt: event.createdAt,
+          authorName: event.authorName,
+          reason: (event.reason ?? null) as never,
+        })),
+      });
+    }
+  }
+
+  // An interview the candidate can see on their own Interviews page.
+  const interviewFor = seekerCandidates.get('Product Designer');
+  if (interviewFor) {
+    const already = await prisma.interview.findFirst({ where: { candidateId: interviewFor.id } });
+    if (!already) {
+      await prisma.interview.create({
+        data: {
+          companyId: interviewFor.companyId,
+          candidateId: interviewFor.id,
+          candidateName: seededCandidateUser.name,
+          role: 'Product Designer',
+          type: 'FINAL_ROUND',
+          status: 'SCHEDULED',
+          mode: 'VIDEO',
+          scheduledAt: daysAfter(now, 4),
+          durationMins: 60,
+          panel: ['Ei Phyu', 'Moe Moe'],
+          meetingLink: 'https://meet.example.com/careerhub-demo',
+        },
+      });
+    }
+  }
+
+  // And an offer awaiting their answer, so the Offers page has its two
+  // decisive buttons to show rather than an empty state.
+  const offerFor = seekerCandidates.get('Backend Engineer, Payments');
+  if (offerFor) {
+    const already = await prisma.offer.findFirst({ where: { candidateId: offerFor.id } });
+    if (!already) {
+      const sentAt = daysBefore(now, 2);
+      await prisma.offer.create({
+        data: {
+          companyId: offerFor.companyId,
+          candidateId: offerFor.id,
+          candidateName: seededCandidateUser.name,
+          role: 'Backend Engineer, Payments',
+          department: offerFor.department,
+          baseSalary: 92000,
+          currency: 'USD',
+          equity: '0.10%',
+          startDate: daysAfter(now, 45),
+          status: 'SENT',
+          approvers: ['Thura Zaw', 'Nay Lin'],
+          approvalsReceived: 2,
+          owner: 'Thura Zaw',
+          createdAt: daysBefore(now, 4),
+          sentAt,
+          expiresAt: daysAfter(now, 5),
+        },
+      });
+    }
   }
 
   const seededSaveJob = await prisma.job.findFirst({
